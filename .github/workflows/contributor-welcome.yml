@@ -1,0 +1,84 @@
+name: Contributor welcome
+
+# Quoted: unquoted `on` parses as boolean True under YAML 1.1.
+"on":
+  pull_request_target:
+    types: [opened, closed]
+
+# API-only workflow: it never checks out or runs code from the pull
+# request, so fork code is never executed with a write token.
+permissions:
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: contributor-welcome-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  welcome:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post welcome or merged thank-you comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const author = pr.user.login;
+            const repoUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}`;
+
+            // Skip the repo owner and bots.
+            if (author === context.repo.owner || pr.user.type === 'Bot') {
+              core.info(`Skipping ${author}.`);
+              return;
+            }
+
+            const firstTime = ['FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR', 'NONE']
+              .includes(pr.author_association);
+            const isWelcome = context.action === 'opened' && firstTime;
+            const isMergedThanks = context.action === 'closed' && pr.merged === true;
+            if (!isWelcome && !isMergedThanks) {
+              core.info('Nothing to post for this event.');
+              return;
+            }
+
+            const marker = isWelcome ? '<!-- leo-welcome -->' : '<!-- leo-merged-thanks -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            if (comments.some((c) => (c.body || '').includes(marker))) {
+              core.info('Comment already posted; skipping duplicate.');
+              return;
+            }
+
+            const body = isWelcome
+              ? [
+                  marker,
+                  `Thanks for your first pull request to LEO, @${author}!`,
+                  '',
+                  'What happens next:',
+                  '- A maintainer reviews the change and CI runs the test suite.',
+                  '- For first-time contributors, GitHub holds the workflow run until a maintainer approves it, so checks may sit waiting for a bit. That is normal and nothing is wrong with your PR.',
+                  '- If anything needs adjusting, it will be noted in the review.',
+                  '',
+                  `If LEO is useful to you, starring the repo (${repoUrl}) helps other people find it. That is completely optional: it is not needed for review or merge. Once this PR is merged, you will appear in the contributors list automatically.`,
+                ].join('\n')
+              : [
+                  marker,
+                  `Merged. Thank you, @${author}!`,
+                  '',
+                  'You are now in the contributors list for LEO.',
+                  '',
+                  `If you enjoyed contributing, a star on the repo (${repoUrl}) or sharing it with someone who might find LEO useful helps the project grow. Entirely optional, and thanks again either way.`,
+                ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              body,
+            });
