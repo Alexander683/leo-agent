@@ -53,6 +53,14 @@ jobs:
             });
 
             for (const pr of prs) {
+              // Isolate per-PR failures: one bad entry (deleted author,
+              // locked conversation, transient API error) must not abort
+              // the scan and block every later PR on each scheduled run.
+              try {
+              if (!pr.user || !pr.user.login) {
+                core.warning(`#${pr.number}: author account missing; skipping.`);
+                continue;
+              }
               const author = pr.user.login;
 
               // Skip the repo owner and bots.
@@ -111,4 +119,7 @@ jobs:
                 body,
               });
               core.info(`#${pr.number}: posted ${isWelcome ? 'welcome' : 'merged thank-you'} for @${author}.`);
+              } catch (error) {
+                core.warning(`#${pr.number}: skipping after error: ${error && error.message ? error.message : error}`);
+              }
             }
