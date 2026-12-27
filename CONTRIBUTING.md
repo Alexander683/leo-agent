@@ -56,3 +56,10 @@ actually ran. See [docs/TESTING.md](docs/TESTING.md).
 - Agent reports must match the audit log: claims need evidence from tool
   calls, unverified items are labeled as such.
 - Product messages are professional English on every surface.
+
+## Starring the repo
+
+If LEO is useful to you, starring the repository helps other people find
+it. Starring is always optional and is never a condition for review or
+merge. Contributors appear in the contributors list automatically once
+their pull request is merged.
