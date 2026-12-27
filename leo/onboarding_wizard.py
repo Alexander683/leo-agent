@@ -180,10 +180,17 @@ def _preserve_transport(existing: Any, entry: dict[str, Any]) -> dict[str, Any]:
     Re-running setup rebuilds each slot from the preset; without this merge a
     fallback or vision slot would silently lose the operator's transport
     details. Fields the new entry already decided (model, key env) win.
+    Mapping fields (extra_headers, extra_header_env) merge key by key, so
+    operator-added keys a preset does not define survive a re-run while the
+    preset's own keys still win on a conflict.
     """
     if isinstance(existing, dict):
         for field_name, field_value in existing.items():
-            entry.setdefault(field_name, field_value)
+            current = entry.get(field_name)
+            if isinstance(field_value, dict) and isinstance(current, dict):
+                entry[field_name] = {**field_value, **current}
+            else:
+                entry.setdefault(field_name, field_value)
     return entry
 
 

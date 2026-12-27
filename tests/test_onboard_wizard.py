@@ -245,6 +245,44 @@ def test_rerun_preserves_transport_details_on_every_tier(tmp_path: Any) -> None:
         assert entry["extra_headers"] == {"X-Gateway": "unit"}, slot
 
 
+def test_rerun_merges_operator_headers_into_a_preset_that_defines_its_own(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """opencode-go defines extra_headers; operator keys must still survive."""
+    monkeypatch.delenv("LEO_OPENCODE_SESSION", raising=False)
+    config = tmp_path / "leo.yaml"
+    config.write_text(yaml.safe_dump({
+        "models": {
+            "default": "opencode-go",
+            "providers": {
+                "opencode-go": {
+                    "kind": "anthropic-compatible",
+                    "model": "model-a",
+                    "api_key_env": "ANTHROPIC_AUTH_TOKEN",
+                    "extra_headers": {"User-Agent": "operator/9", "X-Gateway": "unit"},
+                    "extra_header_env": {"X-Gateway-Token": "GATEWAY_TOKEN"},
+                },
+            },
+        },
+    }))
+    result = run_wizard(
+        _answers(preset="opencode-go"),
+        config_path=config, env_file=tmp_path / "env",
+        probe=_ok_probe, service_installer=_installer,
+    )
+    assert result.ok, result.error
+    entry = yaml.safe_load(config.read_text())["models"]["providers"]["opencode-go"]
+    # The preset's User-Agent wins the conflict; the operator key survives.
+    assert entry["extra_headers"] == {
+        "User-Agent": "leo-agent-os/0.1.0",
+        "X-Gateway": "unit",
+    }
+    assert entry["extra_header_env"] == {
+        "x-opencode-session": "LEO_OPENCODE_SESSION",
+        "X-Gateway-Token": "GATEWAY_TOKEN",
+    }
+
+
 def test_opencode_preset_collects_and_keeps_its_session_header(
     tmp_path: Any, monkeypatch: Any
 ) -> None:

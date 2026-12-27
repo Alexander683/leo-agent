@@ -267,11 +267,6 @@ Details and evidence: deep research synthesis.
   cleanup, before writing the final erase and choice line: when VT processing
   was not already enabled, those last escape sequences can print literally.
   The menu itself is drawn while VT is on.
-- `_preserve_transport` merges top-level fields with `setdefault`, so it is
-  shallow: when the preset provides `extra_headers` (`opencode-go` does),
-  header keys the operator added to an existing entry are dropped on a setup
-  re-run instead of being merged key by key. Fields the preset does not model
-  (context window, costs, timeouts) survive.
 - The reviewed secret-gate exception for `tests/test_model_presets.py` is keyed
   `*` (whole file) rather than a line number: any future openai-project-key
   family match anywhere in that file is exempt. The reason is family-limited,
