@@ -182,12 +182,22 @@ def _preserve_transport(existing: Any, entry: dict[str, Any]) -> dict[str, Any]:
     details. Fields the new entry already decided (model, key env) win.
     Mapping fields (extra_headers, extra_header_env) merge key by key, so
     operator-added keys a preset does not define survive a re-run while the
-    preset's own keys still win on a conflict.
+    preset's own keys still win on a conflict. Header names are
+    case-insensitive, so an existing spelling of a preset-owned header
+    (``user-agent`` for ``User-Agent``) is dropped rather than kept
+    alongside the preset key.
     """
     if isinstance(existing, dict):
         for field_name, field_value in existing.items():
             current = entry.get(field_name)
             if isinstance(field_value, dict) and isinstance(current, dict):
+                if field_name in ("extra_headers", "extra_header_env"):
+                    preset_names = {str(key).lower() for key in current}
+                    field_value = {
+                        key: value
+                        for key, value in field_value.items()
+                        if str(key).lower() not in preset_names
+                    }
                 entry[field_name] = {**field_value, **current}
             else:
                 entry.setdefault(field_name, field_value)
