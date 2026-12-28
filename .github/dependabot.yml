@@ -11,6 +11,7 @@ updates:
         update-types: ["minor", "patch"]
       whatsapp-bridge-security:
         applies-to: security-updates
+        patterns: ["*"]
 
   - package-ecosystem: "npm"
     directory: "/desktop"
@@ -23,6 +24,7 @@ updates:
         update-types: ["minor", "patch"]
       desktop-security:
         applies-to: security-updates
+        patterns: ["*"]
 
   - package-ecosystem: "npm"
     directory: "/leo/interfaces/desktop"
@@ -35,6 +37,7 @@ updates:
         update-types: ["minor", "patch"]
       desktop-ui-security:
         applies-to: security-updates
+        patterns: ["*"]
 
   - package-ecosystem: "npm"
     directory: "/ui-tui"
@@ -47,6 +50,7 @@ updates:
         update-types: ["minor", "patch"]
       tui-security:
         applies-to: security-updates
+        patterns: ["*"]
 
   - package-ecosystem: "pip"
     directory: "/"
@@ -59,6 +63,7 @@ updates:
         update-types: ["minor", "patch"]
       python-security:
         applies-to: security-updates
+        patterns: ["*"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
