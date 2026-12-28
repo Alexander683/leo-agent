@@ -1,0 +1,71 @@
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/leo/integrations/whatsapp_bridge"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      whatsapp-bridge-minor-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+      whatsapp-bridge-security:
+        applies-to: security-updates
+
+  - package-ecosystem: "npm"
+    directory: "/desktop"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      desktop-minor-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+      desktop-security:
+        applies-to: security-updates
+
+  - package-ecosystem: "npm"
+    directory: "/leo/interfaces/desktop"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      desktop-ui-minor-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+      desktop-ui-security:
+        applies-to: security-updates
+
+  - package-ecosystem: "npm"
+    directory: "/ui-tui"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      tui-minor-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+      tui-security:
+        applies-to: security-updates
+
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+    groups:
+      python-minor-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
+      python-security:
+        applies-to: security-updates
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    groups:
+      actions-minor-patch:
+        applies-to: version-updates
+        update-types: ["minor", "patch"]
