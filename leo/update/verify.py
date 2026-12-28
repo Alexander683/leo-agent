@@ -75,6 +75,7 @@ the update receipt.
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -298,6 +299,46 @@ def _restart_units(units):
     return 1, "no service manager on this host"
 
 
+
+_PRESERVE = frozenset({".venv", ".leo", ".git", "leo.yaml", ".env"})
+
+
+def _restore_backup(root, backup):
+    """Put the pre-update tree back (standalone installs have no git).
+
+    Operator state in _PRESERVE is never touched; the backup itself is
+    copied, not moved, so it survives for manual recovery. Returns
+    (ok, detail).
+    """
+    root_abs = os.path.abspath(root)
+    backup_abs = os.path.abspath(backup)
+    if not os.path.isdir(backup_abs):
+        return False, "backup tree %s is missing" % backup_abs
+    if backup_abs == root_abs or backup_abs.startswith(root_abs + os.sep):
+        return False, "backup tree %s is inside the install root" % backup_abs
+    try:
+        for name in os.listdir(root_abs):
+            if name in _PRESERVE:
+                continue
+            target = os.path.join(root_abs, name)
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target)
+            else:
+                os.unlink(target)
+        for name in sorted(os.listdir(backup_abs)):
+            if name in _PRESERVE:
+                continue
+            source = os.path.join(backup_abs, name)
+            target = os.path.join(root_abs, name)
+            if os.path.isdir(source) and not os.path.islink(source):
+                shutil.copytree(source, target)
+            else:
+                shutil.copy2(source, target)
+    except OSError as exc:
+        return False, str(exc)
+    return True, "previous tree restored from %s" % backup_abs
+
+
 def _run(argv, cwd=None, timeout=900):
     try:
         done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
@@ -319,6 +360,7 @@ def main(argv=None):
     parser.add_argument("--restart-delay", type=float, default=3.0)
     parser.add_argument("--unit", action="append", default=[])
     parser.add_argument("--deps-moved", action="store_true")
+    parser.add_argument("--backup-dir", default="")
     parser.add_argument("--python", default="")
     args = parser.parse_args(argv)
 
@@ -378,15 +420,26 @@ def main(argv=None):
             detail="no confirmed healthy new process within %ss; rolling back" % (
                 int(args.timeout)))
 
-    code, out = _run(["git", "reset", "--hard", args.pre_commit], cwd=args.install_root)
-    if code != 0:
-        _update(receipt, latest, rid, step="rollback", status="failed",
-                detail="git reset --hard %s FAILED: %s - the checkout may still be the broken version" % (
-                    args.pre_commit[:7], out[:300]),
-                fields={"outcome": "failed", "verified": False,
-                        "rolled_back": False, "snapshots_pruned": 0,
-                        "pruned_snapshot_names": [], "finished_at": _now()})
-        return 1
+    if args.backup_dir:
+        # Standalone install: no git to reset, restore the backed-up tree.
+        restored, out = _restore_backup(args.install_root, args.backup_dir)
+        if not restored:
+            _update(receipt, latest, rid, step="rollback", status="failed",
+                    detail="restoring the previous tree FAILED: %s - the install may still be the broken version" % out[:300],
+                    fields={"outcome": "failed", "verified": False,
+                            "rolled_back": False, "snapshots_pruned": 0,
+                            "pruned_snapshot_names": [], "finished_at": _now()})
+            return 1
+    else:
+        code, out = _run(["git", "reset", "--hard", args.pre_commit], cwd=args.install_root)
+        if code != 0:
+            _update(receipt, latest, rid, step="rollback", status="failed",
+                    detail="git reset --hard %s FAILED: %s - the checkout may still be the broken version" % (
+                        args.pre_commit[:7], out[:300]),
+                    fields={"outcome": "failed", "verified": False,
+                            "rolled_back": False, "snapshots_pruned": 0,
+                            "pruned_snapshot_names": [], "finished_at": _now()})
+            return 1
 
     problems = []
     deps_note = "dependencies were not moved"
@@ -425,7 +478,8 @@ def main(argv=None):
         problems.append(health_note)
 
     detail = "rolled back to %s; %s; %s; %s" % (
-        args.pre_commit[:7], deps_note, restart_note, health_note)
+        args.pre_commit if args.backup_dir else args.pre_commit[:7],
+        deps_note, restart_note, health_note)
     _update(receipt, latest, rid, step="rollback",
             status="failed" if problems else "done", detail=detail,
             fields={"outcome": "failed", "verified": False,
@@ -495,6 +549,7 @@ def start_supervisor(
     health: str | None = None,
     timeout: float | None = None,
     popen: Callable[..., Any] | None = None,
+    backup_dir: Path | str | None = None,
 ) -> Supervisor:
     """Write and spawn the detached verifier.
 
@@ -520,6 +575,10 @@ def start_supervisor(
         argv.extend(["--unit", str(unit)])
     if deps_moved:
         argv.append("--deps-moved")
+    if backup_dir:
+        # Standalone rollback restores this tree instead of git reset;
+        # pre_commit then carries the previous version label.
+        argv.extend(["--backup-dir", str(backup_dir)])
     try:
         process = (popen or subprocess.Popen)(
             argv,

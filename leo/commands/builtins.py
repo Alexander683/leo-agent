@@ -1392,7 +1392,8 @@ async def _update_check(
         if is_standalone_source(root):
             from .. import __version__
 
-            report = await asyncio.to_thread(check_standalone, current_version=__version__)
+            report = await asyncio.to_thread(
+                check_standalone, current_version=__version__, offline=offline)
             return _summary(ctx, "update", report.message, report.data)
         message, data = _update_install_hint(root, applying=False)
         return _summary(ctx, "update", message, data)
@@ -1411,7 +1412,7 @@ async def _update_check(
 
 
 async def _standalone_update_apply(
-    ctx: CommandContext, root: Path, *, no_snapshot: bool,
+    ctx: CommandContext, root: Path, *, no_snapshot: bool, offline: bool = False,
 ) -> CommandResult:
     """Archive installs update by release download/swap, same approval gate."""
     from .. import __version__
@@ -1419,6 +1420,7 @@ async def _standalone_update_apply(
 
     storage = getattr(_update_settings(ctx), "storage", None)
     units, source = _restart_targets()
+    can_restart, _ = _can_restart_on()
     delay = max(1, int(os.getenv("LEO_RESTART_DELAY_SECONDS") or 3))
     report = await asyncio.to_thread(
         apply_standalone,
@@ -1429,6 +1431,12 @@ async def _standalone_update_apply(
         no_snapshot=no_snapshot,
         snapshot_keep=getattr(storage, "snapshot_keep", 2),
         snapshot_compress=getattr(storage, "snapshot_compress", False),
+        snapshot_policy=getattr(storage, "snapshot_policy", "auto"),
+        offline=offline,
+        # The supervisor only watches when a restart can actually happen;
+        # otherwise the apply reports the update unverified, like git.
+        units=list(units) if can_restart else [],
+        restart_delay=delay,
     )
     if report.data.get("receipt_id"):
         await _audit(
@@ -1441,6 +1449,13 @@ async def _standalone_update_apply(
             from ..update.notices import remember
 
             await remember(report.data["receipt_id"])
+        if report.data.get("supervisor_pid"):
+            await _audit(
+                ctx, "slash.update.verify", str(report.data.get("receipt_id")),
+                f"supervisor pid {report.data['supervisor_pid']} watching "
+                f"{report.data.get('health_url')} for "
+                f"{int(report.data.get('verify_timeout') or 0)}s",
+            )
     return _summary(ctx, "update", report.message, report.data)
 
 
@@ -1451,7 +1466,8 @@ async def _update_apply(
     root = _install_root()
     if not (root / ".git").exists():
         if is_standalone_source(root):
-            return await _standalone_update_apply(ctx, root, no_snapshot=no_snapshot)
+            return await _standalone_update_apply(
+                ctx, root, no_snapshot=no_snapshot, offline=offline)
         message, data = _update_install_hint(root, applying=True)
         return _summary(ctx, "update", message, data)
     resolved = resolve_channel(

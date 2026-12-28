@@ -21,14 +21,22 @@ _CHECK = (
     re.compile(r"\bany\s+(?:leo\s+)?updates?\s+(?:available|yet)\b", re.I),
     re.compile(r"\bis\s+there\s+a\s+(?:new|newer)\s+(?:leo\s+)?(?:version|update|release)\b", re.I),
 )
+# A negated request is an instruction not to update, never an install order.
+_NEGATION = re.compile(
+    r"\b(?:don'?t|do\s+not|never)(?:\s+ever)?\s+(?:\w+ly\s+)?"
+    r"(?:update|upgrade|install|check|get)\b",
+    re.I,
+)
 # Questions about updating are conversation, not an install order.
 _QUESTION = re.compile(r"^\s*(?:how|why|what|when|can|could|should|do|does|is)\b.*\?\s*$", re.I | re.S)
 
 
 def update_intent(text: str) -> str | None:
     """Return ``apply``/``check`` for a clear update request, else None."""
-    cleaned = " ".join(str(text or "").split())
+    cleaned = " ".join(str(text or "").replace("\u2019", "'").split())
     if not cleaned or cleaned.startswith("/"):
+        return None
+    if _NEGATION.search(cleaned):
         return None
     if _QUESTION.match(cleaned) and not any(p.search(cleaned) for p in _CHECK):
         return None

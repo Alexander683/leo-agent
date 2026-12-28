@@ -29,8 +29,11 @@ progress, receipt, and a final message naming the installed version.
 
 Database snapshots use `VACUUM INTO` plus `quick_check`. With
 `storage.snapshot_policy: auto` (default) a snapshot is taken only when the
-update touches DB schema files or dependencies; `always` snapshots every
-update, `never` only on explicit request.
+update touches DB schema files or dependencies (an unknown diff snapshots
+to be safe); `always` snapshots every update, `never` skips the snapshot.
+The policy applies to both git and standalone updates. A standalone update
+downloads the release archive, so `--offline` refuses it (and the check)
+instead of downloading.
 
 The normal `install.sh` / `install.ps1` install is a checkout or source archive
 under `~/.local/share/leo-agent` with a private `.venv`. If it was cloned, it is
@@ -89,10 +92,11 @@ Follow any approval prompt and retry with the provided approval ID.
 ## The update pipeline
 
 LEO checks the configured channel, requires a conflict-free checkout and a
-fast-forward, takes a database snapshot and records an update receipt. After
-moving the code it refreshes dependencies as needed. On supported systemd
-installations, a detached supervisor verifies the restart and can roll back a
-failed update.
+fast-forward, takes a database snapshot (per `storage.snapshot_policy`) and
+records an update receipt. After moving the code it refreshes dependencies
+as needed. On supported installations, a detached supervisor verifies the
+restart and can roll back a failed update — to the pre-update commit on a
+git install, or to the backed-up previous tree on a standalone install.
 
 ### Local changes and untracked files
 

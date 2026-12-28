@@ -50,18 +50,26 @@ STEPS = ("guard", "snapshot", "merge", "deps", "verify", "restart", "rollback")
 # Files whose change can migrate the database. With snapshot_policy=auto a
 # code-only update skips the multi-GB snapshot entirely (#449); a schema or
 # dependency change still pays for one.
+# Every module that carries schema DDL (CREATE/ALTER TABLE) belongs here;
+# schedules/service.py and tasks/scheduler.py stay listed conservatively
+# because schedule/task rows migrate through them.
 SCHEMA_FILES = frozenset({
     "leo/db.py", "leo/events_outbox.py", "leo/background_work.py",
     "leo/schedules/service.py", "leo/tasks/scheduler.py",
+    "leo/agents/activity.py", "leo/integrations/gateway.py",
+    "leo/models/compaction.py", "leo/tui/checkpoints.py",
 })
 
 
-def snapshot_needed(policy: str, changed_files: tuple[str, ...], deps_moved: bool) -> bool:
+def snapshot_needed(
+    policy: str, changed_files: tuple[str, ...], deps_moved: bool,
+    *, diff_known: bool = False,
+) -> bool:
     if policy == "always":
         return True
     if policy == "never":
         return False
-    if not changed_files:
+    if not changed_files and not diff_known:
         return True  # unknown diff: fail safe, snapshot
     return deps_moved or any(
         name in SCHEMA_FILES or "migration" in name for name in changed_files
@@ -322,7 +330,7 @@ class UpdateManager:
         offline: bool = False,
         stash: bool = False,
         switch_main: bool = False,
-        snapshot_policy: str = "auto",
+        snapshot_policy: str = "always",
     ) -> UpdateReport:
         """Run the guarded pipeline, optionally against a resolved channel ref.
 
@@ -495,7 +503,7 @@ class UpdateManager:
         offline: bool = False,
         stash: bool = False,
         switch_main: bool = False,
-        snapshot_policy: str = "auto",
+        snapshot_policy: str = "always",
     ) -> UpdateReport:
         root, home = self.root, self.home
         now = self._now()
