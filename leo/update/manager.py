@@ -47,6 +47,26 @@ from . import space, verify
 # supervisor describe the same pipeline.
 STEPS = ("guard", "snapshot", "merge", "deps", "verify", "restart", "rollback")
 
+# Files whose change can migrate the database. With snapshot_policy=auto a
+# code-only update skips the multi-GB snapshot entirely (#449); a schema or
+# dependency change still pays for one.
+SCHEMA_FILES = frozenset({
+    "leo/db.py", "leo/events_outbox.py", "leo/background_work.py",
+    "leo/schedules/service.py", "leo/tasks/scheduler.py",
+})
+
+
+def snapshot_needed(policy: str, changed_files: tuple[str, ...], deps_moved: bool) -> bool:
+    if policy == "always":
+        return True
+    if policy == "never":
+        return False
+    if not changed_files:
+        return True  # unknown diff: fail safe, snapshot
+    return deps_moved or any(
+        name in SCHEMA_FILES or "migration" in name for name in changed_files
+    )
+
 
 @dataclass
 class UpdateDeps:
@@ -302,6 +322,7 @@ class UpdateManager:
         offline: bool = False,
         stash: bool = False,
         switch_main: bool = False,
+        snapshot_policy: str = "auto",
     ) -> UpdateReport:
         """Run the guarded pipeline, optionally against a resolved channel ref.
 
@@ -330,7 +351,7 @@ class UpdateManager:
                 snapshot_keep=snapshot_keep, snapshot_compress=snapshot_compress,
                 no_snapshot=no_snapshot, target_ref=target_ref,
                 channel=channel, offline=offline, stash=stash,
-                switch_main=switch_main,
+                switch_main=switch_main, snapshot_policy=snapshot_policy,
             )
         finally:
             lock.release()
@@ -474,6 +495,7 @@ class UpdateManager:
         offline: bool = False,
         stash: bool = False,
         switch_main: bool = False,
+        snapshot_policy: str = "auto",
     ) -> UpdateReport:
         root, home = self.root, self.home
         now = self._now()
@@ -562,6 +584,8 @@ class UpdateManager:
         # parked, staged or merged yet. A checkout/database/venv write that
         # fills a disk mid-update is far worse than a refusal here.
         db_path = self.deps.db_path() if self.deps.db_path else None
+        take_snapshot = not no_snapshot and snapshot_needed(
+            snapshot_policy, target.changed_files, target.deps_moved)
         measurable = db_path is not None and space.database_footprint(db_path) is not None
         extra_writes: list[tuple[Path, str, int]] = []
         desktop = _desktop_commands(root, target.changed_files)
@@ -586,7 +610,7 @@ class UpdateManager:
         if measurable or no_snapshot:
             plan = space.plan_update_space(
                 root=root, home=home, db_path=db_path,
-                snapshot=not no_snapshot, compress=snapshot_compress,
+                snapshot=take_snapshot, compress=snapshot_compress,
                 git=self.deps.git, target_ref=target.target,
                 tracked_changes=target.tracked_changes,
                 untracked_collisions=target.untracked_collisions,
@@ -675,12 +699,14 @@ class UpdateManager:
 
         # -- snapshot --------------------------------------------------------
         snapshot_path: Path | None = None
-        if no_snapshot:
+        if not take_snapshot:
+            reason = ("explicit --no-snapshot" if no_snapshot else
+                      f"snapshot_policy={snapshot_policy}: no schema or dependency change")
             receipt.followup(
                 "snapshot",
-                "--no-snapshot was passed: there is no database copy for this update",
+                f"no database copy for this update ({reason})",
             )
-            receipt.step("snapshot", "skipped", "explicit --no-snapshot", now=now)
+            receipt.step("snapshot", "skipped", reason, now=now)
         else:
             db_path = self.deps.db_path() if self.deps.db_path else None
             stage("snapshot")
@@ -827,6 +853,15 @@ class UpdateManager:
                  "units": units, "restart_source": source},
             )
 
+        try:
+            import re as _re
+
+            _match = _re.search(r'(?m)^version\s*=\s*"([^"]+)"',
+                                (root / "pyproject.toml").read_text(encoding="utf-8"))
+            if _match:
+                receipt.update(to_version=_match.group(1))
+        except OSError:
+            pass
         stage("verify")
         supervisor = verify.start_supervisor(
             home=home,

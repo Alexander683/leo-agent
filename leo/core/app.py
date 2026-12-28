@@ -7268,6 +7268,13 @@ class LeoApp:
         # A stop only counts if it arrives during THIS turn: clear any leftover
         # request first, then remember when the turn started. A slash command is
         # not a turn — clearing here would consume the request /stop just wrote.
+        # "update yourself" routes deterministically to /update apply (one
+        # approval card, stage progress) instead of model shell improvisation.
+        from ..update.intent import routed_command
+
+        routed = routed_command(text) if not attachments else None
+        if routed:
+            text = routed
         is_slash = text.lstrip().startswith("/")
         if not is_slash:
             await self._clear_turn_stop(conversation_id)
@@ -8089,6 +8096,11 @@ class LeoApp:
         # A stop only counts if it arrives during THIS turn: clear any leftover
         # request first, then remember when the turn started. A slash command is
         # not a turn — clearing here would consume the request /stop just wrote.
+        from ..update.intent import routed_command
+
+        routed = routed_command(text) if not attachments else None
+        if routed:
+            text = routed
         is_slash = text.lstrip().startswith("/")
         if not is_slash:
             await self._clear_turn_stop(conversation_id)

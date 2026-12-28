@@ -1,11 +1,11 @@
 """Consistent SQLite snapshots taken just before an update moves code.
 
 A code rollback is worthless if the new code already migrated the database.
-``sqlite3.Connection.backup`` copies a live database page by page under the
-source's own locking (WAL included), which a plain file copy cannot promise.
-The copy is then opened and integrity-checked before it is accepted: an
-unreadable "backup" is worse than none, because it would be trusted during an
-incident.
+``VACUUM INTO`` copies a live database consistently (WAL included) without
+the backup API's page-restart livelock under a busy writer, which a plain
+file copy cannot promise either. The copy is then opened and quick-checked
+before it is accepted: an unreadable "backup" is worse than none, because it
+would be trusted during an incident.
 
 Retention is deliberately tiny (newest two automatic copies). These files contain the whole
 personal agent database, and an unbounded pile of them is both a disk and a
@@ -151,8 +151,12 @@ def snapshot_database(
         ) as staging:
             raw = Path(staging) / "snapshot.db"
             with closing(sqlite3.connect(f"{source_path.resolve().as_uri()}?mode=ro", uri=True,
-                                         timeout=30)) as source, closing(sqlite3.connect(raw)) as dest:
-                source.backup(dest)
+                                         timeout=30)) as source:
+                # VACUUM INTO, not Connection.backup: the backup API restarts
+                # its copy whenever another connection writes, so a busy live
+                # database can livelock it for tens of minutes (#449).
+                source.execute("VACUUM INTO ?", (str(raw),))
+            with closing(sqlite3.connect(raw)) as dest:
                 dest.execute("PRAGMA journal_mode=DELETE")
             _verify(raw)
             artifact = raw
@@ -204,9 +208,12 @@ def _digest(stream) -> bytes:
 
 
 def _verify(path: Path) -> None:
+    # quick_check, not integrity_check: the full check re-reads every page of
+    # a multi-GB database on every update (#449). quick_check still catches a
+    # truncated or structurally broken copy, which is what a snapshot needs.
     with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-        if conn.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-            raise ValueError("SQLite integrity check failed")
+        if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise ValueError("SQLite quick check failed")
 
 
 def _publish(source: Path, target: Path) -> None:

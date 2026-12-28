@@ -16,17 +16,27 @@ exact update instruction. Its hints are:
 | pip / venv | package under `site-packages` or `dist-packages` | `python -m pip install -U leo-agent-os` | no |
 | uv tool | package under `~/.local/share/uv/tools/<name>` (or `UV_TOOL_DIR`) | `uv tool upgrade leo-agent-os` | no |
 | Homebrew | package under a Homebrew prefix `Cellar`/`opt` | `brew upgrade leo` | no |
-| standalone | frozen bundle, or an app dir with `pyproject.toml` / `.venv` | install a new official LEO release from the [releases page](https://github.com/shoaibyazdani/leo-agent/releases/latest) | no |
+| standalone | archive install: app dir with `pyproject.toml` + `leo/`, no `.git` | `/update apply` (downloads the latest release archive and swaps code, preserving `.venv`, `.leo`, `leo.yaml`) | yes |
+| frozen desktop | PyInstaller bundle | install a new official LEO release from the [releases page](https://github.com/shoaibyazdani/leo-agent/releases/latest) | no |
 | unknown | none of the above | `install.sh` / `install.ps1` reinstall | no |
 
-Only a git checkout is self-updating: the running process may rewrite that
-tree. Package-manager installs belong to their manager, and detection never
-claims otherwise (`can_self_update` is true for git alone).
+Git checkouts and standalone archive installs are self-updating. Package-manager
+installs belong to their manager, and detection never claims otherwise.
+
+Asking in chat to "update yourself" (or "check for updates") routes to the
+same `/update apply` / `/update check` pipeline: one approval card, stage
+progress, receipt, and a final message naming the installed version.
+
+Database snapshots use `VACUUM INTO` plus `quick_check`. With
+`storage.snapshot_policy: auto` (default) a snapshot is taken only when the
+update touches DB schema files or dependencies; `always` snapshots every
+update, `never` only on explicit request.
 
 The normal `install.sh` / `install.ps1` install is a checkout or source archive
 under `~/.local/share/leo-agent` with a private `.venv`. If it was cloned, it is
-a git install; if it came from the archive (no `.git`), it is standalone and you
-update by re-running the installer.
+a git install; if it came from the archive (no `.git`), it is standalone and
+`/update apply` downloads the latest release archive and swaps the code in
+place, keeping the previous tree under `LEO_HOME/update-backups` for rollback.
 
 ## WebUI and desktop
 
