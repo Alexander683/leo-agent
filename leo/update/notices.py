@@ -48,10 +48,17 @@ async def deliver(adapters) -> None:
             receipt = store.load(path) if path else None
             if not receipt or receipt.id != rid or receipt.outcome == "running":
                 continue
+            version = receipt.data.get("to_version")
             if receipt.data.get("rolled_back"):
                 text = "↩️ The update failed verification and LEO rolled back."
             elif receipt.outcome == "success" and receipt.data.get("verified"):
                 text = "✅ LEO restarted and passed the health check."
+                if version:
+                    text = f"✅ LEO {version} is installed, restarted, and healthy."
+            elif receipt.outcome == "success" and version and receipt.data.get("restarted"):
+                # Standalone swap: this process answering after the restart
+                # is the health evidence; name the version it now runs.
+                text = f"✅ LEO {version} is installed and restarted."
             else:
                 text = "⚠️ LEO could not verify this update."
             claimed = await db.execute("DELETE FROM kv WHERE key=? AND value=?", (key, value))

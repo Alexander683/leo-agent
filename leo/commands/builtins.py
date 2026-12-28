@@ -34,6 +34,7 @@ from ..update import UpdateDeps, UpdateManager
 from ..update.channels import DEFAULT_CHANNEL, GitRunner, resolve_channel
 from ..update.check import UpdateCheck, check_for_update
 from ..update.install_source import detect_install_source
+from ..update.standalone import apply_standalone, check_standalone, is_standalone_source
 from .registry import (
     ALL_SURFACES,
     ArgumentSpec,
@@ -1388,6 +1389,12 @@ async def _update_check(
 ) -> CommandResult:
     root = _install_root()
     if not (root / ".git").exists():
+        if is_standalone_source(root):
+            from .. import __version__
+
+            report = await asyncio.to_thread(
+                check_standalone, current_version=__version__, offline=offline)
+            return _summary(ctx, "update", report.message, report.data)
         message, data = _update_install_hint(root, applying=False)
         return _summary(ctx, "update", message, data)
     name = _update_channel_name(ctx, channel)
@@ -1404,12 +1411,63 @@ async def _update_check(
     return _summary(ctx, "update", message, data)
 
 
+async def _standalone_update_apply(
+    ctx: CommandContext, root: Path, *, no_snapshot: bool, offline: bool = False,
+) -> CommandResult:
+    """Archive installs update by release download/swap, same approval gate."""
+    from .. import __version__
+    from ..update.manager import _install_deps_default
+
+    storage = getattr(_update_settings(ctx), "storage", None)
+    units, source = _restart_targets()
+    can_restart, _ = _can_restart_on()
+    delay = max(1, int(os.getenv("LEO_RESTART_DELAY_SECONDS") or 3))
+    report = await asyncio.to_thread(
+        apply_standalone,
+        root=root, home=_update_home(), current_version=__version__,
+        db_path=_update_db_path(),
+        restart=lambda: _spawn_restart(units, delay),
+        install_deps=_install_deps_default,
+        no_snapshot=no_snapshot,
+        snapshot_keep=getattr(storage, "snapshot_keep", 2),
+        snapshot_compress=getattr(storage, "snapshot_compress", False),
+        snapshot_policy=getattr(storage, "snapshot_policy", "auto"),
+        offline=offline,
+        # The supervisor only watches when a restart can actually happen;
+        # otherwise the apply reports the update unverified, like git.
+        units=list(units) if can_restart else [],
+        restart_delay=delay,
+    )
+    if report.data.get("receipt_id"):
+        await _audit(
+            ctx, "slash.update.apply", str(root),
+            f"standalone {report.data.get('from_version')} -> "
+            f"{report.data.get('to_version')}; receipt {report.data['receipt_id']}; "
+            f"restarted={bool(report.data.get('restarted'))}",
+        )
+        if report.data.get("restarted"):
+            from ..update.notices import remember
+
+            await remember(report.data["receipt_id"])
+        if report.data.get("supervisor_pid"):
+            await _audit(
+                ctx, "slash.update.verify", str(report.data.get("receipt_id")),
+                f"supervisor pid {report.data['supervisor_pid']} watching "
+                f"{report.data.get('health_url')} for "
+                f"{int(report.data.get('verify_timeout') or 0)}s",
+            )
+    return _summary(ctx, "update", report.message, report.data)
+
+
 async def _update_apply(
     ctx: CommandContext, *, no_snapshot: bool, offline: bool, channel: str | None,
     stash: bool = False, switch_main: bool = False,
 ) -> CommandResult:
     root = _install_root()
     if not (root / ".git").exists():
+        if is_standalone_source(root):
+            return await _standalone_update_apply(
+                ctx, root, no_snapshot=no_snapshot, offline=offline)
         message, data = _update_install_hint(root, applying=True)
         return _summary(ctx, "update", message, data)
     resolved = resolve_channel(
@@ -1441,6 +1499,7 @@ async def _update_apply(
         no_snapshot=no_snapshot, target_ref=target_ref,
         channel=resolved.channel, offline=offline,
         stash=stash, switch_main=switch_main,
+        snapshot_policy=getattr(storage, "snapshot_policy", "auto"),
     )
     data = report.data
     if data.get("receipt_id"):

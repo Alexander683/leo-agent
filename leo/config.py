@@ -628,6 +628,9 @@ class StorageConfig(BaseModel):
 
     snapshot_keep: int = Field(default=2, ge=1, le=100)
     snapshot_compress: bool = False
+    # auto: snapshot only when an update touches DB schema or dependencies;
+    # always: every update; never: only an explicit request snapshots.
+    snapshot_policy: str = Field(default="auto", pattern="^(auto|always|never)$")
     disk_alerts: bool = False
     # Watch, compact, reclaim and critical thresholds in MiB.
     budget_mib: tuple[int, int, int, int] = (500, 1024, 2048, 5120)

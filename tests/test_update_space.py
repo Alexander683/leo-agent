@@ -299,7 +299,8 @@ def test_ten_normal_update_cycles_keep_the_latest_rollback(tmp_path):
 
     reports = []
     for _ in range(10):
-        report = manager.apply()
+        # Snapshot retention is under test; auto would skip a code-only diff.
+        report = manager.apply(snapshot_policy="always")
         assert report.data["updated"] is True, report.message
         reports.append(report)
 
@@ -397,7 +398,7 @@ def test_manager_records_space_plan_in_report_and_receipt(tmp_path):
         ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/x.py"),
     }), db_path=lambda: database)
 
-    report = manager.apply()
+    report = manager.apply(snapshot_policy="always")
 
     assert report.data["updated"] is True
     assert report.data["space"]["ok"] is True
@@ -420,7 +421,7 @@ def test_manager_merge_exhaustion_names_the_snapshot_and_no_restart(tmp_path):
             (1, "error: No space left on device"),
     }), db_path=lambda: database)
 
-    report = manager.apply()
+    report = manager.apply(snapshot_policy="always")
 
     assert report.ok is False
     assert "disk filled" in report.message

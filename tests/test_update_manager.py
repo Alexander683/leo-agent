@@ -1066,7 +1066,9 @@ def test_rotation_receipt_and_unverified_paths(root, home, tmp_path, monkeypatch
         restart_targets=lambda: ([] if mode == "no_units" else ["leo.service"], "test"),
         spawn_restart=lambda units, delay: mode != "restart_failed",
     ))
-    assert manager.apply(snapshot_keep=3).updated
+    # Rotation is about the snapshot, so ask for one explicitly: under
+    # snapshot_policy=auto this code-only diff would skip it.
+    assert manager.apply(snapshot_keep=3, snapshot_policy="always").updated
     store = ReceiptStore(home)
     receipt = store.latest()
     assert receipt.data["snapshot_keep"] == 3
