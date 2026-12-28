@@ -322,7 +322,7 @@ jobs:
           node-version: "24"
 
       - name: Download all signed artifacts and reports
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: signed-*
           path: release-in
