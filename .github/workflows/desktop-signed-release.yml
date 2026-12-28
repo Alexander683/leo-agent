@@ -135,7 +135,7 @@ jobs:
             desktop/package-lock.json
             leo/interfaces/desktop/package-lock.json
 
-      - uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@v7
 
       - name: Build renderer
         working-directory: leo/interfaces/desktop

@@ -68,7 +68,7 @@ jobs:
             leo/interfaces/desktop/package-lock.json
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v7
 
       - name: Build renderer
         working-directory: leo/interfaces/desktop
