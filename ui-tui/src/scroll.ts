@@ -105,3 +105,45 @@ export function sliceLines<T extends { height: number }>(
   }
   return out;
 }
+
+export const WHEEL_LINES = 3;
+
+// SGR mouse sequences arrive either raw (`\x1b[<b;x;yM`) or with Ink's leading
+// ESC stripped on the first event (`[<b;x;yM`).
+const SGR_MOUSE_CHUNK = /^(?:\u001b?\[<\d+;\d+;\d+[Mm])+$/;
+const SGR_MOUSE_EVENT = /\u001b?\[<(\d+);\d+;\d+([Mm])/g;
+
+/** True when the entire chunk is one or more SGR mouse sequences. */
+export function isMouseInput(chunk: string): boolean {
+  return Boolean(chunk) && SGR_MOUSE_CHUNK.test(chunk);
+}
+
+/**
+ * Net transcript line delta for SGR mouse-wheel events in a chunk, or null
+ * when the chunk has no vertical wheel events (or is not a valid SGR mouse
+ * chunk). Wheel up (button 64, with any modifier bits) returns -3 per tick;
+ * wheel down (button 65) returns +3 per tick. Clicks, drags, releases,
+ * horizontal wheel, and malformed sequences return null.
+ */
+export function wheelDelta(chunk: string): number | null {
+  if (!isMouseInput(chunk)) return null;
+  let delta = 0;
+  let sawWheel = false;
+  for (const match of chunk.matchAll(SGR_MOUSE_EVENT)) {
+    const button = Number(match[1]);
+    const kind = match[2];
+    if (kind !== "M") continue;
+    // Bit 6 (64) marks wheel events; bit 5 (32) marks motion/drag.
+    // Bits 2..4 (4/8/16) are Shift/Meta/Ctrl; bits 0..1 are direction (0=up, 1=down).
+    if ((button & 64) === 0 || (button & 32) !== 0) continue;
+    const direction = button & 3;
+    if (direction === 0) {
+      delta -= WHEEL_LINES;
+      sawWheel = true;
+    } else if (direction === 1) {
+      delta += WHEEL_LINES;
+      sawWheel = true;
+    }
+  }
+  return sawWheel ? delta : null;
+}

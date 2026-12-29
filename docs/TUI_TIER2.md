@@ -90,7 +90,9 @@ overlay (including explicit per-job
 before denying), turn separators with a sticky `↳` prompt line, collapsible
 thinking/tool trails with
 counts (`ctrl+y` / `ctrl+t`), a scrollable transcript with a scrollbar
-(`pageup`/`pagedown`, `home`/`end`), width-aware status rule, and an i18n catalog
+(`pageup`/`pagedown`, `home`/`end`, and SGR mouse wheel — hold `Shift` while
+dragging in most terminals for native text selection while mouse reporting is
+active), width-aware status rule, and an i18n catalog
 bridge: the Python catalog is the single source of prose, shipped to Ink over
 the protocol with per-key English fallback. Assistant replies render as
 streaming Markdown blocks with stable boundaries (paragraph, heading, fence,
