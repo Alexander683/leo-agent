@@ -47,6 +47,47 @@ def verify_timeout() -> float:
     return max(MIN_TIMEOUT_SECONDS, min(value, MAX_TIMEOUT_SECONDS))
 
 
+def probe_health(url: str | None = None, *, timeout: float = 1.5) -> dict[str, Any] | None:
+    """Query the health endpoint and return its JSON body when healthy."""
+    import json
+    import urllib.request
+
+    target = url or health_url()
+    try:
+        with urllib.request.urlopen(target, timeout=timeout) as response:
+            if getattr(response, "status", 200) != 200:
+                return None
+            data = json.loads(response.read(65536) or b"{}")
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("ok") is False or str(data.get("status", "")).lower() in ("error", "failed"):
+        return None
+    return data
+
+
+def health_pid(payload: dict[str, Any] | None) -> int | None:
+    """Extract a positive serving pid from a health payload, or None."""
+    if not isinstance(payload, dict):
+        return None
+    try:
+        value = int(payload.get("pid") or 0)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def health_version(payload: dict[str, Any] | None) -> str | None:
+    """Extract a non-empty version string from a health payload, or None."""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("version")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
 def decide(*, healthy: bool, deadline_reached: bool = False) -> str:
     """Pure decision used by the supervisor loop.
 
@@ -76,11 +117,16 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
 import urllib.request
 from datetime import datetime, timezone
+
+
+class _SupervisorTerminated(BaseException):
+    """Raised on SIGTERM so the receipt still closes with a final verdict."""
 
 
 def _now():
@@ -140,11 +186,14 @@ def _rotate_verified(receipt, latest, rid):
     if data.get("id") != rid or (_read(latest) or {}).get("id") != rid:
         return []
     name, keep = data.get("rollback_name"), data.get("snapshot_keep")
-    if not isinstance(name, str) or type(keep) is not int or not 1 <= keep <= 100:
+    if type(keep) is not int or not 1 <= keep <= 100:
+        return []
+    if name is not None and not isinstance(name, str):
         return []
     directory = Path(receipt).parent.parent / "update-snapshots"
+    current = (directory / name) if name else None
     try:
-        return _prune(directory, keep, directory / name)
+        return _prune(directory, keep, current)
     except Exception as exc:
         print("Snapshot rotation skipped:", exc, file=sys.stderr)
         return []
@@ -367,6 +416,39 @@ def main(argv=None):
     receipt = args.receipt
     latest = args.latest
     rid = args.receipt_id
+
+    def _on_term(signum, _frame):
+        raise _SupervisorTerminated("signal %s" % signum)
+
+    previous_term = None
+    if hasattr(signal, "SIGTERM"):
+        try:
+            previous_term = signal.signal(signal.SIGTERM, _on_term)
+        except (OSError, ValueError):
+            previous_term = None
+
+    try:
+        return _run_supervisor(args, receipt, latest, rid)
+    except BaseException as exc:
+        current = _read(receipt)
+        if current is not None and current.get("outcome") == "running":
+            _update(receipt, latest, rid, step="verify", status="failed",
+                    detail="verification supervisor exited before completion (%s)" % exc,
+                    fields={"outcome": "failed", "verified": False,
+                            "snapshots_pruned": 0, "pruned_snapshot_names": [],
+                            "finished_at": _now()})
+        if isinstance(exc, (_SupervisorTerminated, Exception)):
+            return 1
+        raise
+    finally:
+        if previous_term is not None and hasattr(signal, "SIGTERM"):
+            try:
+                signal.signal(signal.SIGTERM, previous_term)
+            except (OSError, ValueError):
+                pass
+
+
+def _run_supervisor(args, receipt, latest, rid):
     started = time.monotonic()
     deadline = started + max(1.0, args.timeout)
     grace = started + max(0.0, args.restart_delay) + 2.0
@@ -374,9 +456,17 @@ def main(argv=None):
     baseline_units = {unit: _main_pid(unit) for unit in args.unit}
     saw_downtime = False
 
+    watch_fields = None
+    try:
+        base_pid = int(baseline_health or 0)
+    except (TypeError, ValueError):
+        base_pid = 0
+    if base_pid > 0:
+        watch_fields = {"baseline_pid": base_pid}
     _update(receipt, latest, rid, step="verify", status="watching",
             detail="%s every %ss; deadline %ss" % (
-                args.health_url, int(2), int(args.timeout)))
+                args.health_url, int(2), int(args.timeout)),
+            fields=watch_fields)
 
     while time.monotonic() < deadline:
         time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
@@ -408,9 +498,11 @@ def main(argv=None):
         # answering the whole time is not a successful update.
         if identified:
             removed = _rotate_verified(receipt, latest, rid)
+            pruned_note = ("; pruned %d snapshot(s): %s" % (len(removed), ", ".join(removed))
+                           if removed else "")
             _update(receipt, latest, rid, step="verify", status="healthy",
-                    detail="confirmed new process healthy after %ss (pid=%s)" % (
-                        int(time.monotonic() - started), pid or "?"),
+                    detail="confirmed new process healthy after %ss (pid=%s)%s" % (
+                        int(time.monotonic() - started), pid or "?", pruned_note),
                     fields={"outcome": "success", "verified": True, "snapshots_pruned": len(removed),
                             "pruned_snapshot_names": removed,
                             "finished_at": _now()})

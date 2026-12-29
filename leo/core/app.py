@@ -9615,6 +9615,7 @@ class LeoApp:
         report: dict[str, Any] = {
             "status": "ok" if self.initialized else "not-initialized",
             "version": __version__,
+            "pid": os.getpid(),
             "db": str(self.settings.db_path),
             "disk": disk_sample(self.settings.db_path),
             "process_sample": latest.as_dict() if latest else None,

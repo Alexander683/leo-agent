@@ -331,3 +331,37 @@ def test_supervisor_standalone_rollback_restores_backup(tmp_path):
     latest = store.latest()
     assert latest.outcome == "failed"
     assert latest.data["rolled_back"] is True
+
+
+def test_standalone_no_restart_auto_skip_prunes_snapshots(tmp_path):
+    from datetime import datetime, timezone
+    from leo.update.receipt import ReceiptStore
+
+    home = tmp_path / "home"
+    db = tmp_path / "leo.db"
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("CREATE TABLE sample (v TEXT)")
+        conn.execute("INSERT INTO sample VALUES ('ok')")
+        conn.commit()
+    finally:
+        conn.close()
+    copies = [
+        snapshot_database(
+            db, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25, 0, 0, i, tzinfo=timezone.utc),
+        ).path
+        for i in range(5)
+    ]
+
+    _, report = _apply(
+        tmp_path, archive=_archive("0.1.4"), db_path=db,
+        no_snapshot=False, snapshot_policy="auto", snapshot_keep=2, units=[],
+    )
+    assert report.ok and report.updated, report.message
+    assert report.data["snapshot"] is None
+    latest = ReceiptStore(home).latest()
+    assert latest.outcome == "success"
+    assert latest.data["snapshots_pruned"] == 3
+    assert sorted(latest.data["pruned_snapshot_names"]) == sorted(p.name for p in copies[:3])
+    assert [p for p in copies if p.exists()] == copies[-2:]

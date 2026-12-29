@@ -38,9 +38,9 @@ from .guard import (
     untracked_collisions,
 )
 from .lock import LockHeld, UpdateLock, lock_path
-from .receipt import ReceiptStore, utcnow
+from .receipt import Receipt, ReceiptStore, reconcile_dead_receipt, utcnow
 from .rotation import _prune
-from .snapshot import KEEP_DEFAULT, inventory_snapshot_dir, snapshot_database
+from .snapshot import KEEP_DEFAULT, inventory_snapshot_dir, snapshot_database, snapshot_dir
 from . import space, verify
 
 # Receipt step names, kept stable so status/history and the standalone
@@ -93,6 +93,7 @@ class UpdateDeps:
     now: Callable[[], datetime] = utcnow
     popen: Callable[..., Any] | None = None
     which: Callable[[str], str | None] | None = None
+    health_probe: Callable[[], dict[str, Any] | None] | None = None
     install_deps: Callable[[Path], tuple[bool, str]] | None = None
     restart_delay: Callable[[], int] | None = None
 
@@ -514,6 +515,8 @@ class UpdateManager:
         # (each able to reset/restart) - refuse until the first one resolves.
         store = ReceiptStore(home)
         previous = store.latest()
+        if previous is not None:
+            self._reconcile_receipt(previous)
         if previous is not None and previous.display().get("outcome") == "running":
             return UpdateReport(
                 False, False,
@@ -849,8 +852,9 @@ class UpdateManager:
             reason = "no service units to restart" if not units else "no service manager available"
             receipt.step("restart", "skipped", reason, now=now)
             receipt.finish("success", now=now, verified=False)
-            if snapshot_path is not None:
-                removed = _prune(snapshot_path.parent, snapshot_keep, snapshot_path)
+            if snapshot_path is not None or not no_snapshot:
+                directory = snapshot_path.parent if snapshot_path is not None else snapshot_dir(home)
+                removed = _prune(directory, snapshot_keep, snapshot_path)
                 receipt.update(snapshots_pruned=len(removed), pruned_snapshot_names=removed)
             return UpdateReport(
                 True, True,
@@ -870,6 +874,9 @@ class UpdateManager:
                 receipt.update(to_version=_match.group(1))
         except OSError:
             pass
+        baseline_pid = verify.health_pid((self.deps.health_probe or verify.probe_health)())
+        if baseline_pid is not None:
+            receipt.update(baseline_pid=baseline_pid)
         stage("verify")
         supervisor = verify.start_supervisor(
             home=home,
@@ -951,6 +958,38 @@ class UpdateManager:
             common,
         )
 
+    def _reconcile_receipt(self, receipt: Receipt) -> bool:
+        """Close an orphaned restarted receipt if its verifier supervisor died."""
+        if receipt.outcome != "running" or receipt.has_live_owner():
+            return False
+        if not (receipt.data.get("restarted") or receipt.data.get("supervisor_pid")):
+            return False
+        payload = (self.deps.health_probe or verify.probe_health)()
+        serving_pid = verify.health_pid(payload)
+        current_commit: str | None = None
+        current_version: str | None = None
+        if receipt.data.get("install_kind") == "standalone":
+            # Read the running process version from /health (or this process if
+            # it is the one answering), never from pyproject.toml on disk.
+            current_version = verify.health_version(payload)
+            if current_version is None and serving_pid == os.getpid():
+                from .. import __version__
+
+                current_version = __version__
+        else:
+            code, out = self.deps.git("rev-parse", "HEAD", cwd=self.root)
+            if code == 0 and out.strip():
+                current_commit = out.strip()
+        return reconcile_dead_receipt(
+            receipt,
+            current_commit=current_commit,
+            current_version=current_version,
+            healthy=payload is not None,
+            serving_pid=serving_pid,
+            home=self.home,
+            now=self._now(),
+        )
+
     # -- status / history ----------------------------------------------------
     def status(self) -> UpdateReport:
         store = ReceiptStore(self.home)
@@ -961,6 +1000,7 @@ class UpdateManager:
                 "No update receipts yet. /update apply creates one.",
                 {"receipt": None},
             )
+        self._reconcile_receipt(receipt)
         shown = receipt.display()
         return UpdateReport(
             True, bool(shown.get("verified")),
@@ -972,6 +1012,8 @@ class UpdateManager:
         receipts = ReceiptStore(self.home).recent(limit=max(1, min(int(limit), 100)))
         if not receipts:
             return UpdateReport(True, False, "No update receipts yet.", {"receipts": []})
+        for receipt in receipts:
+            self._reconcile_receipt(receipt)
         lines = [f"Recent updates ({len(receipts)}):"]
         lines.extend(f"  {receipt.summary_line()}" for receipt in receipts)
         return UpdateReport(
@@ -1011,6 +1053,8 @@ class UpdateManager:
         root = self.root
         store = ReceiptStore(self.home)
         latest = store.latest()
+        if latest is not None:
+            self._reconcile_receipt(latest)
         if latest is not None and latest.display().get("outcome") == "running":
             return UpdateReport(
                 False, False,

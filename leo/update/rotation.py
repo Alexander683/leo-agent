@@ -34,17 +34,21 @@ def _managed(path: Path) -> bool:
         return False
 
 
-def _prune(directory: Path, keep: int, current: Path) -> list[str]:
-    """Only rotate updater-owned names. Always protect this update's rollback."""
-    if (current.parent != directory or not _AUTO.fullmatch(current.name)
-            or not _managed(current) or _sidecars(current) or keep < 1):
+def _prune(directory: Path, keep: int, current: Path | None = None) -> list[str]:
+    """Only rotate updater-owned names. Never remove the newest or protected rollback."""
+    if type(keep) is not int or keep < 1:
+        return []
+    if current is not None and (
+        current.parent != directory or not _AUTO.fullmatch(current.name)
+        or not _managed(current) or _sidecars(current)
+    ):
         return []
     removed = []
     try:
         candidates = []
         for path in directory.iterdir():
             match = _AUTO.fullmatch(path.name)
-            if match and path != current and not path.is_symlink() and path.is_file():
+            if match and not path.is_symlink() and path.is_file():
                 try:
                     datetime.strptime(match[1], "%Y%m%dT%H%M%SZ")
                 except ValueError:
@@ -54,10 +58,23 @@ def _prune(directory: Path, keep: int, current: Path) -> list[str]:
                     candidates.append((match[1], path.stat().st_mtime_ns, int(suffix or 0), path))
     except OSError:
         return []
-    for _, _, _, stale in sorted(candidates, reverse=True)[keep - 1:]:
+    ranked = sorted(candidates, reverse=True)
+    if not ranked:
+        return []
+    newest = ranked[0][3]
+    if current is None:
+        protected = newest
+        stale_items = ranked[keep:]
+    else:
+        protected = current
+        others = [item for item in ranked if item[3] != current]
+        stale_items = [item for item in others[keep - 1:] if item[3] != newest]
+    for _, _, _, stale in stale_items:
         try:
-            if not _managed(current) or _sidecars(current):
+            if not _managed(protected) or _sidecars(protected):
                 break
+            if stale == newest:
+                continue
             if not _sidecars(stale) and _managed(stale):
                 stale.unlink()
                 _log.info("Pruned updater snapshot %s", stale.name)

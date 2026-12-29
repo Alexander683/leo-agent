@@ -8,12 +8,28 @@ import os
 import time
 from pathlib import Path
 
-from .. import db
+from .. import __version__, db
 from ..contracts import current_turn_context, utcnow
-from .receipt import ReceiptStore
+from . import verify
+from .receipt import ReceiptStore, reconcile_dead_receipt
 
 _LOG = logging.getLogger(__name__)
 _PREFIX = "update.notice."
+
+
+def _current_commit(root: Path) -> str | None:
+    if not (root / ".git").exists():
+        return None
+    import subprocess
+
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root, capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.strip() or None if done.returncode == 0 else None
 
 
 async def remember(receipt_id: str) -> None:
@@ -29,11 +45,13 @@ async def remember(receipt_id: str) -> None:
         _LOG.warning("Could not save update notification destination")
 
 
-async def deliver(adapters) -> None:
+async def deliver(adapters, *, health_probe=None) -> None:
     """Gateway and worker share the database and the update receipt directory."""
     try:
         rows = await db.fetchall("SELECT key,value FROM kv WHERE key GLOB 'update.notice.*' LIMIT 10")
-        store = ReceiptStore(Path(os.getenv("LEO_HOME") or Path.home() / ".config" / "leo"))
+        home = Path(os.getenv("LEO_HOME") or Path.home() / ".config" / "leo")
+        store = ReceiptStore(home)
+        install_root = Path(os.getenv("LEO_INSTALL_ROOT") or Path(__file__).resolve().parents[2])
         for row in rows:
             key, value = row["key"], row["value"]
             dest = json.loads(value)
@@ -46,6 +64,23 @@ async def deliver(adapters) -> None:
             rid = key[len(_PREFIX):]
             path = store.path_for(rid)
             receipt = store.load(path) if path else None
+            if receipt and receipt.id == rid and receipt.outcome == "running" and not receipt.has_live_owner():
+                # If the detached verifier died without recording a verdict,
+                # probe /health so verification still requires proof that a new
+                # serving process (distinct from baseline_pid) is answering.
+                payload = await asyncio.to_thread(health_probe or verify.probe_health)
+                serving_pid = verify.health_pid(payload)
+                serving_version = verify.health_version(payload)
+                if serving_version is None and serving_pid == os.getpid():
+                    serving_version = __version__
+                reconcile_dead_receipt(
+                    receipt,
+                    current_commit=_current_commit(install_root),
+                    current_version=serving_version,
+                    healthy=payload is not None,
+                    serving_pid=serving_pid,
+                    home=home,
+                )
             if not receipt or receipt.id != rid or receipt.outcome == "running":
                 continue
             version = receipt.data.get("to_version")

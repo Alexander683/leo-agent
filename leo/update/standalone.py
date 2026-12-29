@@ -35,7 +35,7 @@ from .manager import SCHEMA_FILES, snapshot_needed
 from .progress import stage
 from .receipt import ReceiptStore, utcnow
 from .rotation import _prune
-from .snapshot import KEEP_DEFAULT, snapshot_database
+from .snapshot import KEEP_DEFAULT, snapshot_database, snapshot_dir
 
 RELEASES_API = "https://api.github.com/repos/shoaibyazdani/leo-agent/releases/latest"
 ARCHIVE_URL = "https://github.com/shoaibyazdani/leo-agent/archive/refs/tags/{tag}.tar.gz"
@@ -295,6 +295,7 @@ def apply_standalone(
     units: list[str] | None = None,
     restart_delay: int = 3,
     popen: Callable[..., Any] | None = None,
+    health_probe: Callable[[], dict[str, Any] | None] | None = None,
     fetch_json: Callable[[str], dict[str, Any]] = _fetch_json,
     fetch_bytes: Callable[[str], bytes] = _fetch_bytes,
 ) -> StandaloneReport:
@@ -334,6 +335,7 @@ def apply_standalone(
             snapshot_keep=snapshot_keep, snapshot_compress=snapshot_compress,
             snapshot_policy=snapshot_policy, units=list(units or []),
             restart_delay=restart_delay, popen=popen,
+            health_probe=health_probe,
             fetch_json=fetch_json, fetch_bytes=fetch_bytes,
         )
     finally:
@@ -508,6 +510,9 @@ def _apply_locked(**kw: Any) -> StandaloneReport:
     units = list(kw.get("units") or [])
     supervisor = None
     if units and backup is not None:
+        baseline_pid = verify.health_pid((kw.get("health_probe") or verify.probe_health)())
+        if baseline_pid is not None:
+            receipt.update(baseline_pid=baseline_pid)
         stage("verify")
         supervisor = verify.start_supervisor(
             home=home, receipt_id=receipt.id, receipt_path=receipt.path,
@@ -557,8 +562,9 @@ def _apply_locked(**kw: Any) -> StandaloneReport:
         _terminate(supervisor.pid)
         receipt.update(supervisor_pid=None)
         receipt.step("verify", "cancelled", "no restart was scheduled", now=now)
-    if snapshot_path is not None:
-        removed = _prune(snapshot_path.parent, kw["snapshot_keep"], snapshot_path)
+    if snapshot_path is not None or not kw["no_snapshot"]:
+        directory = snapshot_path.parent if snapshot_path is not None else snapshot_dir(home)
+        removed = _prune(directory, kw["snapshot_keep"], snapshot_path)
         receipt.update(snapshots_pruned=len(removed), pruned_snapshot_names=removed)
     receipt.finish("success", now=now, verified=False)
     if restarted:
