@@ -567,3 +567,66 @@ def test_bounded_turn_concurrency_clamps_callers():
     assert bounded_turn_concurrency(None) == DEFAULT_TURN_CONCURRENCY
     assert bounded_turn_concurrency(0) == 1
     assert bounded_turn_concurrency(999) == MAX_TURN_CONCURRENCY
+
+
+@pytest.mark.parametrize(
+    ("env_name", "bad_value"),
+    [
+        # security
+        ("LEO_SECURITY_WORKSPACE_TRUST_DAYS", "99999"),
+        ("LEO_SECURITY_WORKSPACE_TRUST_DAYS", "-1"),
+        ("LEO_SECURITY_APPROVAL_POLL_SECONDS", "0.01"),
+        ("LEO_SECURITY_APPROVAL_POLL_SECONDS", "120"),
+        ("LEO_SECURITY_CONVERSATION_GRANT_SECONDS", "10"),
+        ("LEO_SECURITY_REVIEWER_TIMEOUT_SECONDS", "0.5"),
+        # dashboard_compat
+        ("LEO_DASHBOARD_COMPAT_SESSION_TTL_SECONDS", "60"),
+        ("LEO_DASHBOARD_COMPAT_SESSION_TTL_SECONDS", "999999999"),
+        # automation + watcher
+        ("LEO_AUTOMATION_SCRIPT_TIMEOUT_SECONDS", "0"),
+        ("LEO_AUTOMATION_SCRIPT_TIMEOUT_SECONDS", "9999"),
+        ("LEO_AUTOMATION_MONITOR_TIMEOUT_SECONDS", "0.1"),
+        ("LEO_AUTOMATION_MONITOR_MAX_BYTES", "500"),
+        ("LEO_WATCHER_CADENCE_SECONDS", "0"),
+        ("LEO_WATCHER_CADENCE_SECONDS", "59"),
+        # compaction / context / stall_guard / speech / models / updates
+        ("LEO_COMPACTION_OBJECTIVE_CHARS", "100"),
+        ("LEO_CONTEXT_MAX_MESSAGE_CHARS", "-1"),
+        ("LEO_CONTEXT_PROTECT_HEAD_MESSAGES", "51"),
+        ("LEO_STALL_GUARD_MAX_NUDGES", "5"),
+        ("LEO_SPEECH_MAX_CHARS", "0"),
+        ("LEO_SPEECH_TIMEOUT_SECONDS", "0.5"),
+        ("LEO_MODELS_RATE_LIMIT_COOLDOWN_SECONDS", "-5"),
+        ("LEO_MODELS_TRANSIENT_COOLDOWN_SECONDS", "9999"),
+        ("LEO_UPDATES_CHECK_INTERVAL_HOURS", "0"),
+    ],
+)
+def test_env_override_out_of_bounds_raises_value_error_naming_var(
+    tmp_path, monkeypatch, env_name, bad_value,
+):
+    with pytest.raises(ValueError, match=env_name):
+        _load(tmp_path, env={env_name: bad_value}, monkeypatch=monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("env_name", "value", "accessor", "expected"),
+    [
+        ("LEO_SECURITY_WORKSPACE_TRUST_DAYS", "3650.0", lambda s: s.security.workspace_trust_days, 3650.0),
+        ("LEO_SECURITY_APPROVAL_POLL_SECONDS", "0.05", lambda s: s.security.approval_poll_seconds, 0.05),
+        ("LEO_SECURITY_CONVERSATION_GRANT_SECONDS", "60", lambda s: s.security.conversation_grant_seconds, 60),
+        ("LEO_DASHBOARD_COMPAT_SESSION_TTL_SECONDS", "3600", lambda s: s.dashboard_compat.session_ttl_seconds, 3600),
+        ("LEO_AUTOMATION_SCRIPT_TIMEOUT_SECONDS", "600", lambda s: s.automation.script_timeout_seconds, 600),
+        ("LEO_WATCHER_CADENCE_SECONDS", "60", lambda s: s.automation.watcher.cadence_seconds, 60),
+        ("LEO_COMPACTION_OBJECTIVE_CHARS", "200", lambda s: s.compaction.objective_chars, 200),
+        ("LEO_CONTEXT_PROTECT_HEAD_MESSAGES", "50", lambda s: s.context.protect_head_messages, 50),
+        ("LEO_STALL_GUARD_MAX_NUDGES", "2", lambda s: s.stall_guard.max_nudges, 2),
+        ("LEO_SPEECH_MAX_CHARS", "1", lambda s: s.speech.max_chars, 1),
+        ("LEO_MODELS_RATE_LIMIT_COOLDOWN_SECONDS", "3600.0", lambda s: s.models.rate_limit_cooldown_seconds, 3600.0),
+        ("LEO_UPDATES_CHECK_INTERVAL_HOURS", "168", lambda s: s.updates.check_interval_hours, 168),
+    ],
+)
+def test_env_override_valid_boundaries_apply(
+    tmp_path, monkeypatch, env_name, value, accessor, expected,
+):
+    settings = _load(tmp_path, env={env_name: value}, monkeypatch=monkeypatch)
+    assert accessor(settings) == expected

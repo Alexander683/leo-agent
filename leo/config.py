@@ -10,7 +10,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import yaml
-from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, ValidationError, field_validator
 
 # Environment-variable names are identifiers, never secret values. Keeping the
 # strict grammar here prevents a credential accidentally being pasted into a
@@ -1405,6 +1405,29 @@ class DisplayConfig(BaseModel):
     voice_record_seconds: int = Field(default=30, ge=1, le=300)
 
 
+def _apply_env_override(target: BaseModel, field: str, value: Any, env_name: str) -> None:
+    """Validate and assign an env override against ``target``'s Pydantic field bounds."""
+    try:
+        validated = target.__pydantic_validator__.validate_assignment(
+            target.model_copy(), field, value
+        )
+    except ValidationError as exc:
+        detail = "; ".join(err.get("msg", str(err)) for err in exc.errors()) or str(exc)
+        message = f"{env_name} is invalid ({value!r}): {detail}"
+        if target.model_config.get("validate_assignment"):
+            raise ValidationError.from_exception_data(
+                target.__class__.__name__,
+                [{
+                    "type": "value_error",
+                    "loc": ("env", env_name),
+                    "input": value,
+                    "ctx": {"error": ValueError(message)},
+                }],
+            ) from exc
+        raise ValueError(message) from exc
+    setattr(target, field, getattr(validated, field))
+
+
 class Settings(BaseModel):
     app_name: str = "LEO"
     environment: str = "local"
@@ -1666,7 +1689,7 @@ class Settings(BaseModel):
                                 f"{env_name} must be macos_say, command or fake; "
                                 f"got {value!r}"
                             )
-                    setattr(target, field, value)
+                    _apply_env_override(target, field, value, env_name)
         # Watcher overrides are nested, so they need their own strict parsing.
         for field, current in {
             "enabled": settings.automation.watcher.enabled,
@@ -1695,7 +1718,7 @@ class Settings(BaseModel):
                     value = time.fromisoformat(str(value)).strftime("%H:%M")
                 except ValueError as exc:
                     raise ValueError(f"{env_name} must be HH:MM; got {value!r}") from exc
-            setattr(settings.automation.watcher, field, value)
+            _apply_env_override(settings.automation.watcher, field, value, env_name)
         from leo.chatgpt import slots
 
         for name, slot in slots(settings.paths.data, requested_default).items():
