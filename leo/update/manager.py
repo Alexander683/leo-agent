@@ -38,7 +38,14 @@ from .guard import (
     untracked_collisions,
 )
 from .lock import LockHeld, UpdateLock, lock_path
-from .receipt import Receipt, ReceiptStore, _positive_int, reconcile_dead_receipt, utcnow
+from .receipt import (
+    Receipt,
+    ReceiptStore,
+    _positive_int,
+    needs_reconciliation,
+    reconcile_dead_receipt,
+    utcnow,
+)
 from .rotation import _prune
 from .snapshot import KEEP_DEFAULT, inventory_snapshot_dir, snapshot_database, snapshot_dir
 from . import space, verify
@@ -966,7 +973,7 @@ class UpdateManager:
 
     def _reconcile_receipt(self, receipt: Receipt) -> bool:
         """Close an orphaned restarted receipt if its verifier supervisor died."""
-        if receipt.outcome != "running" or receipt.has_live_owner():
+        if not needs_reconciliation(receipt):
             return False
         if not (receipt.data.get("restarted") or receipt.data.get("supervisor_pid")):
             return False

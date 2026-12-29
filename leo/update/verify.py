@@ -126,7 +126,7 @@ from datetime import datetime, timezone
 
 
 class _SupervisorTerminated(BaseException):
-    """Raised on SIGTERM so the receipt still closes with a final verdict."""
+    """Raised on SIGTERM so the supervisor exits cleanly and defers to reconciliation."""
 
 
 def _now():
@@ -429,6 +429,12 @@ def main(argv=None):
 
     try:
         return _run_supervisor(args, receipt, latest, rid)
+    except _SupervisorTerminated as exc:
+        current = _read(receipt)
+        if current is not None and current.get("outcome") == "running":
+            _update(receipt, latest, rid, step="verify", status="interrupted",
+                    detail="verification supervisor stopped (%s); deferring to startup reconciliation" % exc)
+        return 1
     except BaseException as exc:
         current = _read(receipt)
         if current is not None and current.get("outcome") == "running":
@@ -437,7 +443,7 @@ def main(argv=None):
                     fields={"outcome": "failed", "verified": False,
                             "snapshots_pruned": 0, "pruned_snapshot_names": [],
                             "finished_at": _now()})
-        if isinstance(exc, (_SupervisorTerminated, Exception)):
+        if isinstance(exc, Exception):
             return 1
         raise
     finally:

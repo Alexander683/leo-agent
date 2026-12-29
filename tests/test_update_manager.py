@@ -1725,3 +1725,204 @@ def test_reconcile_dead_receipt_not_fooled_by_reused_supervisor_pid(root, home):
         unrelated.terminate()
         unrelated.wait(timeout=5)
 
+
+def test_supervisor_sigterm_leaves_receipt_running_for_reconciliation(root, home, tmp_path):
+    import json
+    import runpy
+    import signal
+
+    source = _make_db(tmp_path / "source.db")
+    copies = [
+        snapshot_database(
+            source, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25, 0, 0, i, tzinfo=timezone.utc),
+        ).path
+        for i in range(5)
+    ]
+
+    store = ReceiptStore(home)
+    receipt = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    receipt.update(
+        restarted=True, supervisor_pid=99999999, baseline_pid=1234, snapshot_keep=2,
+    )
+
+    script = verify.write_supervisor_script(store.directory, receipt.id)
+    main = runpy.run_path(str(script))["main"]
+
+    def _hit_sigterm(_url):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return None
+
+    main.__globals__.update(_health=_hit_sigterm)
+    code = main([
+        "--install-root", str(root), "--pre-commit", "a" * 40,
+        "--receipt", str(receipt.path), "--latest", str(store.latest_path),
+        "--receipt-id", receipt.id, "--health-url", "test",
+        "--timeout", "10", "--restart-delay", "0",
+    ])
+    assert code == 1
+
+    # SIGTERM must leave the receipt running so the restarted process can reconcile it.
+    for path in (receipt.path, store.latest_path):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert payload["outcome"] == "running"
+        assert payload["verified"] is False
+        assert payload["finished_at"] is None
+        assert any(
+            s["name"] == "verify" and s["status"] == "interrupted"
+            for s in payload["steps"]
+        )
+
+    # Once the new process is healthy under a new pid, reconciliation verifies and prunes.
+    manager = UpdateManager(_deps(
+        root, home, _git_map({("rev-parse", "HEAD"): (0, "b" * 40)}),
+        health_probe=lambda: {"ok": True, "pid": 5678},
+    ))
+    report = manager.status()
+    assert report.data["receipt"]["outcome"] == "success"
+    assert report.data["receipt"]["verified"] is True
+    assert report.data["receipt"]["snapshots_pruned"] == 3
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
+
+def test_reconcile_reopens_receipt_failed_by_supervisor_termination(root, home, tmp_path):
+    import json
+    from leo.update.receipt import reconcile_dead_receipt
+
+    source = _make_db(tmp_path / "source.db")
+    copies = [
+        snapshot_database(
+            source, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25, 0, 0, i, tzinfo=timezone.utc),
+        ).path
+        for i in range(5)
+    ]
+
+    store = ReceiptStore(home)
+    receipt = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    receipt.update(
+        restarted=True, supervisor_pid=99999999, baseline_pid=1234, snapshot_keep=2,
+    )
+    receipt.step(
+        "verify", "failed",
+        "verification supervisor exited before completion (signal 15)",
+    )
+    receipt.finish(
+        "failed", verified=False, snapshots_pruned=0, pruned_snapshot_names=[],
+    )
+    steps_before = len(receipt.data["steps"])
+
+    # While unhealthy or still served by baseline_pid, stay failed and idempotent (no extra steps).
+    assert reconcile_dead_receipt(
+        receipt, current_commit="b" * 40, healthy=False, serving_pid=None, home=home,
+    ) is False
+    assert reconcile_dead_receipt(
+        receipt, current_commit="b" * 40, healthy=True, serving_pid=1234, home=home,
+    ) is False
+    assert len(store.load(receipt.path).data["steps"]) == steps_before
+    assert all(p.exists() for p in copies)
+
+    # Once target commit is healthy under a new pid, re-open to verified and prune snapshots.
+    manager = UpdateManager(_deps(
+        root, home, _git_map({("rev-parse", "HEAD"): (0, "b" * 40)}),
+        health_probe=lambda: {"ok": True, "pid": 5678},
+    ))
+    report = manager.status()
+    assert report.data["receipt"]["outcome"] == "success"
+    assert report.data["receipt"]["verified"] is True
+    assert report.data["receipt"]["snapshots_pruned"] == 3
+    for path in (receipt.path, store.latest_path):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert payload["outcome"] == "success"
+        assert payload["verified"] is True
+        assert payload["snapshots_pruned"] == 3
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
+    # A receipt that genuinely timed out / rolled back must never be re-opened.
+    rolled = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    rolled.update(restarted=True, supervisor_pid=99999999, baseline_pid=1234)
+    rolled.step("verify", "timed_out", "no confirmed healthy new process")
+    rolled.finish("failed", verified=False, rolled_back=True)
+    assert reconcile_dead_receipt(
+        rolled, current_commit="b" * 40, healthy=True, serving_pid=5678, home=home,
+    ) is False
+    assert store.load(rolled.path).outcome == "failed"
+
+
+def test_notices_deliver_reopens_sigterm_failed_receipt(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import time as _time
+    from types import SimpleNamespace
+    from leo.update import notices
+
+    home = tmp_path / "home"
+    source = _make_db(tmp_path / "source.db")
+    copies = [
+        snapshot_database(
+            source, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25, 0, 0, i, tzinfo=timezone.utc),
+        ).path
+        for i in range(4)
+    ]
+
+    store = ReceiptStore(home)
+    receipt = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    receipt.update(
+        restarted=True, supervisor_pid=99999999, baseline_pid=1234, snapshot_keep=2,
+    )
+    receipt.step(
+        "verify", "failed",
+        "verification supervisor exited before completion (signal 15)",
+    )
+    receipt.finish(
+        "failed", verified=False, snapshots_pruned=0, pruned_snapshot_names=[],
+    )
+
+    monkeypatch.setenv("LEO_HOME", str(home))
+    monkeypatch.setattr(notices, "_current_commit", lambda _root: "b" * 40)
+
+    kv: dict[str, str] = {
+        f"update.notice.{receipt.id}": json.dumps(
+            {"channel": "telegram", "target": "chat1", "thread": None,
+             "expires": _time.time() + 600}
+        )
+    }
+
+    async def fake_fetchall(_sql):
+        return [{"key": k, "value": v} for k, v in list(kv.items())]
+
+    async def fake_execute(sql, params=()):
+        if sql.startswith("DELETE"):
+            existed = kv.pop(params[0], None) is not None
+            return SimpleNamespace(rowcount=1 if existed else 0)
+        return SimpleNamespace(rowcount=0)
+
+    sent: list[str] = []
+
+    class _Adapter:
+        async def send(self, _target, text, **_kw):
+            sent.append(text)
+            return {"success": True}
+
+    monkeypatch.setattr(notices.db, "fetchall", fake_fetchall)
+    monkeypatch.setattr(notices.db, "execute", fake_execute)
+
+    asyncio.run(notices.deliver(
+        {"telegram": _Adapter()},
+        health_probe=lambda: {"ok": True, "pid": 5678},
+    ))
+    assert len(sent) == 1
+    assert "passed the health check" in sent[0]
+    assert store.load(receipt.path).outcome == "success"
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
+
