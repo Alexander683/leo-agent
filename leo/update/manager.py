@@ -93,7 +93,7 @@ class UpdateDeps:
     now: Callable[[], datetime] = utcnow
     popen: Callable[..., Any] | None = None
     which: Callable[[str], str | None] | None = None
-    health_check: Callable[[], bool] | None = None
+    health_probe: Callable[[], dict[str, Any] | None] | None = None
     install_deps: Callable[[Path], tuple[bool, str]] | None = None
     restart_delay: Callable[[], int] | None = None
 
@@ -203,24 +203,6 @@ def _cache_writes(
     if space.filesystem_id(cache) == space.filesystem_id(root):
         return []
     return [(Path(cache), purpose, int(amount))]
-
-
-def _probe_health_default() -> bool:
-    import json
-    import urllib.request
-
-    try:
-        with urllib.request.urlopen(verify.health_url(), timeout=1.5) as response:
-            if getattr(response, "status", 200) != 200:
-                return False
-            data = json.loads(response.read(65536) or b"{}")
-    except Exception:  # noqa: BLE001
-        return False
-    if not isinstance(data, dict):
-        return False
-    if data.get("ok") is False or str(data.get("status", "")).lower() in ("error", "failed"):
-        return False
-    return True
 
 
 def _terminate(pid: int | None) -> None:
@@ -892,6 +874,9 @@ class UpdateManager:
                 receipt.update(to_version=_match.group(1))
         except OSError:
             pass
+        baseline_pid = verify.health_pid((self.deps.health_probe or verify.probe_health)())
+        if baseline_pid is not None:
+            receipt.update(baseline_pid=baseline_pid)
         stage("verify")
         supervisor = verify.start_supervisor(
             home=home,
@@ -979,30 +964,28 @@ class UpdateManager:
             return False
         if not (receipt.data.get("restarted") or receipt.data.get("supervisor_pid")):
             return False
+        payload = (self.deps.health_probe or verify.probe_health)()
+        serving_pid = verify.health_pid(payload)
         current_commit: str | None = None
         current_version: str | None = None
         if receipt.data.get("install_kind") == "standalone":
-            try:
-                import re as _re
+            # Read the running process version from /health (or this process if
+            # it is the one answering), never from pyproject.toml on disk.
+            current_version = verify.health_version(payload)
+            if current_version is None and serving_pid == os.getpid():
+                from .. import __version__
 
-                match = _re.search(
-                    r'(?m)^version\s*=\s*"([^"]+)"',
-                    (self.root / "pyproject.toml").read_text(encoding="utf-8"),
-                )
-                if match:
-                    current_version = match.group(1)
-            except OSError:
-                pass
+                current_version = __version__
         else:
             code, out = self.deps.git("rev-parse", "HEAD", cwd=self.root)
             if code == 0 and out.strip():
                 current_commit = out.strip()
-        healthy = bool((self.deps.health_check or _probe_health_default)())
         return reconcile_dead_receipt(
             receipt,
             current_commit=current_commit,
             current_version=current_version,
-            healthy=healthy,
+            healthy=payload is not None,
+            serving_pid=serving_pid,
             home=self.home,
             now=self._now(),
         )

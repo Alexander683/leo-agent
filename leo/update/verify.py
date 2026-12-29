@@ -47,6 +47,47 @@ def verify_timeout() -> float:
     return max(MIN_TIMEOUT_SECONDS, min(value, MAX_TIMEOUT_SECONDS))
 
 
+def probe_health(url: str | None = None, *, timeout: float = 1.5) -> dict[str, Any] | None:
+    """Query the health endpoint and return its JSON body when healthy."""
+    import json
+    import urllib.request
+
+    target = url or health_url()
+    try:
+        with urllib.request.urlopen(target, timeout=timeout) as response:
+            if getattr(response, "status", 200) != 200:
+                return None
+            data = json.loads(response.read(65536) or b"{}")
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("ok") is False or str(data.get("status", "")).lower() in ("error", "failed"):
+        return None
+    return data
+
+
+def health_pid(payload: dict[str, Any] | None) -> int | None:
+    """Extract a positive serving pid from a health payload, or None."""
+    if not isinstance(payload, dict):
+        return None
+    try:
+        value = int(payload.get("pid") or 0)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def health_version(payload: dict[str, Any] | None) -> str | None:
+    """Extract a non-empty version string from a health payload, or None."""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("version")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
 def decide(*, healthy: bool, deadline_reached: bool = False) -> str:
     """Pure decision used by the supervisor loop.
 
@@ -415,9 +456,17 @@ def _run_supervisor(args, receipt, latest, rid):
     baseline_units = {unit: _main_pid(unit) for unit in args.unit}
     saw_downtime = False
 
+    watch_fields = None
+    try:
+        base_pid = int(baseline_health or 0)
+    except (TypeError, ValueError):
+        base_pid = 0
+    if base_pid > 0:
+        watch_fields = {"baseline_pid": base_pid}
     _update(receipt, latest, rid, step="verify", status="watching",
             detail="%s every %ss; deadline %ss" % (
-                args.health_url, int(2), int(args.timeout)))
+                args.health_url, int(2), int(args.timeout)),
+            fields=watch_fields)
 
     while time.monotonic() < deadline:
         time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))

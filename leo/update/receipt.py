@@ -351,79 +351,143 @@ def iter_steps(receipt: Receipt) -> Iterable[dict[str, Any]]:
             yield step
 
 
+def _positive_int(raw: Any) -> int | None:
+    try:
+        value = int(raw or 0)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
 def reconcile_dead_receipt(
     receipt: Receipt,
     *,
     current_commit: str | None = None,
     current_version: str | None = None,
     healthy: bool = False,
+    serving_pid: int | None = None,
     home: Path | None = None,
     now: datetime | None = None,
 ) -> bool:
     """Close a ``running`` receipt on disk whose owning processes have died.
 
-    When the detached verifier supervisor exits unexpectedly (for instance on
-    SIGKILL during a service restart), the receipt would otherwise remain
-    ``outcome: running, verified: false`` forever and deferred snapshot pruning
-    would never run. Returns ``True`` when the receipt was finalized.
+    Guards concurrent reconcilers across processes with a lock and disk re-read
+    so only the first closer prunes snapshots and writes the final verdict.
+    Following the honesty rule in :mod:`leo.update.verify`, marking an update
+    ``verified`` requires positive proof that a different serving process than
+    ``baseline_pid`` is now answering healthy on the target commit/version.
     """
     if receipt.outcome != "running" or receipt.has_live_owner():
         return False
-    if receipt.path.name == LATEST_NAME:
-        canonical = receipt.store.path_for(receipt.id)
-        if canonical is not None:
-            receipt.path = canonical
 
-    restarted = bool(receipt.data.get("restarted"))
-    standalone = receipt.data.get("install_kind") == "standalone"
-    if standalone:
-        target = str(receipt.data.get("to_version") or "")
-        previous = str(receipt.data.get("from_version") or "")
-        actual = str(current_version or "")
-    else:
-        target = str(receipt.data.get("to_commit") or "")
-        previous = str(receipt.data.get("from_commit") or "")
-        actual = str(current_commit or "")
+    canonical = receipt.path
+    if canonical.name == LATEST_NAME:
+        resolved = receipt.store.path_for(receipt.id)
+        if resolved is not None:
+            canonical = resolved
 
-    on_target = bool(target and actual and actual == target)
-    on_previous = bool(previous and actual and actual == previous and actual != target)
+    from .lock import LockHeld, UpdateLock
 
-    if restarted and on_target and healthy:
-        removed: list[str] = []
-        keep = receipt.data.get("snapshot_keep")
-        if home is not None and type(keep) is int and 1 <= keep <= 100:
-            from .rotation import _prune
+    lock = UpdateLock(receipt.store.directory / ".reconcile.lock")
+    try:
+        lock.acquire()
+    except (LockHeld, OSError):
+        return False
+    try:
+        fresh = receipt.store.load(canonical)
+        if fresh is None:
+            return False
+        if fresh.outcome != "running" or fresh.has_live_owner():
+            receipt.path = fresh.path
+            receipt.data = fresh.data
+            return False
 
-            directory = Path(home) / "update-snapshots"
-            rollback_name = receipt.data.get("rollback_name")
-            current = (directory / rollback_name) if isinstance(rollback_name, str) and rollback_name else None
-            removed = _prune(directory, keep, current)
-        pruned_note = f"; pruned {len(removed)} snapshot(s): {', '.join(removed)}" if removed else ""
-        label = actual if standalone else _short(actual)
-        receipt.step(
-            "verify", "healthy",
-            f"reconciled after supervisor exit: running target {label}{pruned_note}",
-            now=now,
+        restarted = bool(fresh.data.get("restarted"))
+        standalone = fresh.data.get("install_kind") == "standalone"
+        if standalone:
+            target = str(fresh.data.get("to_version") or "")
+            previous = str(fresh.data.get("from_version") or "")
+            actual = str(current_version or "")
+        else:
+            target = str(fresh.data.get("to_commit") or "")
+            previous = str(fresh.data.get("from_commit") or "")
+            actual = str(current_commit or "")
+
+        on_target = bool(target and actual and actual == target)
+        on_previous = bool(previous and actual and actual == previous and actual != target)
+
+        baseline_pid = _positive_int(fresh.data.get("baseline_pid"))
+        actual_pid = _positive_int(serving_pid)
+        updater_pid = _positive_int(fresh.data.get("pid"))
+        new_process = bool(
+            healthy
+            and actual_pid is not None
+            and baseline_pid is not None
+            and actual_pid != baseline_pid
+            and (updater_pid is None or actual_pid != updater_pid)
         )
-        receipt.finish(
-            "success", now=now, verified=True,
-            snapshots_pruned=len(removed), pruned_snapshot_names=removed,
-        )
-        _log.info("Reconciled dead-supervisor receipt %s as verified (%s)", receipt.id, label)
+
+        if restarted and on_target and new_process:
+            removed: list[str] = []
+            keep = fresh.data.get("snapshot_keep")
+            if home is not None and type(keep) is int and 1 <= keep <= 100:
+                from .rotation import _prune
+
+                directory = Path(home) / "update-snapshots"
+                rollback_name = fresh.data.get("rollback_name")
+                current = (
+                    (directory / rollback_name)
+                    if isinstance(rollback_name, str) and rollback_name
+                    else None
+                )
+                removed = _prune(directory, keep, current)
+            pruned_note = (
+                f"; pruned {len(removed)} snapshot(s): {', '.join(removed)}"
+                if removed else ""
+            )
+            label = actual if standalone else _short(actual)
+            fresh.step(
+                "verify", "healthy",
+                f"reconciled after supervisor exit: running target {label} "
+                f"(pid={actual_pid}){pruned_note}",
+                now=now,
+            )
+            fresh.finish(
+                "success", now=now, verified=True,
+                snapshots_pruned=len(removed), pruned_snapshot_names=removed,
+            )
+            _log.info(
+                "Reconciled dead-supervisor receipt %s as verified (%s, pid=%s)",
+                fresh.id, label, actual_pid,
+            )
+        else:
+            rolled_back = bool(fresh.data.get("rolled_back") or (restarted and on_previous))
+            if rolled_back:
+                reason = "rolled back to previous version"
+            elif restarted and on_target and healthy and actual_pid is not None and actual_pid == baseline_pid:
+                reason = f"old process still answering health (pid={actual_pid})"
+            elif restarted and on_target and healthy:
+                reason = "new serving process could not be confirmed"
+            elif restarted:
+                reason = "target version not confirmed healthy"
+            else:
+                reason = "updater exited before restart"
+            fresh.step(
+                "verify", "failed",
+                f"reconciled after supervisor exit: {reason}",
+                now=now,
+            )
+            fresh.finish(
+                "failed", now=now, verified=False, rolled_back=rolled_back,
+                snapshots_pruned=0, pruned_snapshot_names=[],
+            )
+            _log.warning(
+                "Reconciled dead-supervisor receipt %s as failed (%s)",
+                fresh.id, reason,
+            )
+
+        receipt.path = fresh.path
+        receipt.data = fresh.data
         return True
-
-    rolled_back = bool(receipt.data.get("rolled_back") or (restarted and on_previous))
-    reason = ("rolled back to previous version" if rolled_back
-              else "target version not confirmed healthy" if restarted
-              else "updater exited before restart")
-    receipt.step(
-        "verify", "failed",
-        f"reconciled after supervisor exit: {reason}",
-        now=now,
-    )
-    receipt.finish(
-        "failed", now=now, verified=False, rolled_back=rolled_back,
-        snapshots_pruned=0, pruned_snapshot_names=[],
-    )
-    _log.warning("Reconciled dead-supervisor receipt %s as failed (%s)", receipt.id, reason)
-    return True
+    finally:
+        lock.release()

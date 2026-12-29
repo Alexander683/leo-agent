@@ -295,6 +295,7 @@ def apply_standalone(
     units: list[str] | None = None,
     restart_delay: int = 3,
     popen: Callable[..., Any] | None = None,
+    health_probe: Callable[[], dict[str, Any] | None] | None = None,
     fetch_json: Callable[[str], dict[str, Any]] = _fetch_json,
     fetch_bytes: Callable[[str], bytes] = _fetch_bytes,
 ) -> StandaloneReport:
@@ -334,6 +335,7 @@ def apply_standalone(
             snapshot_keep=snapshot_keep, snapshot_compress=snapshot_compress,
             snapshot_policy=snapshot_policy, units=list(units or []),
             restart_delay=restart_delay, popen=popen,
+            health_probe=health_probe,
             fetch_json=fetch_json, fetch_bytes=fetch_bytes,
         )
     finally:
@@ -508,6 +510,9 @@ def _apply_locked(**kw: Any) -> StandaloneReport:
     units = list(kw.get("units") or [])
     supervisor = None
     if units and backup is not None:
+        baseline_pid = verify.health_pid((kw.get("health_probe") or verify.probe_health)())
+        if baseline_pid is not None:
+            receipt.update(baseline_pid=baseline_pid)
         stage("verify")
         supervisor = verify.start_supervisor(
             home=home, receipt_id=receipt.id, receipt_path=receipt.path,

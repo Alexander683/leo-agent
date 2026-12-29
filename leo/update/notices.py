@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .. import __version__, db
 from ..contracts import current_turn_context, utcnow
+from . import verify
 from .receipt import ReceiptStore, reconcile_dead_receipt
 
 _LOG = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ async def remember(receipt_id: str) -> None:
         _LOG.warning("Could not save update notification destination")
 
 
-async def deliver(adapters) -> None:
+async def deliver(adapters, *, health_probe=None) -> None:
     """Gateway and worker share the database and the update receipt directory."""
     try:
         rows = await db.fetchall("SELECT key,value FROM kv WHERE key GLOB 'update.notice.*' LIMIT 10")
@@ -64,13 +65,20 @@ async def deliver(adapters) -> None:
             path = store.path_for(rid)
             receipt = store.load(path) if path else None
             if receipt and receipt.id == rid and receipt.outcome == "running" and not receipt.has_live_owner():
-                # This process is up and polling: if the detached verifier died
-                # without recording a verdict, reconcile the receipt on disk.
+                # If the detached verifier died without recording a verdict,
+                # probe /health so verification still requires proof that a new
+                # serving process (distinct from baseline_pid) is answering.
+                payload = (health_probe or verify.probe_health)()
+                serving_pid = verify.health_pid(payload)
+                serving_version = verify.health_version(payload)
+                if serving_version is None and serving_pid == os.getpid():
+                    serving_version = __version__
                 reconcile_dead_receipt(
                     receipt,
                     current_commit=_current_commit(install_root),
-                    current_version=__version__,
-                    healthy=True,
+                    current_version=serving_version,
+                    healthy=payload is not None,
+                    serving_pid=serving_pid,
                     home=home,
                 )
             if not receipt or receipt.id != rid or receipt.outcome == "running":
