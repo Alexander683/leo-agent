@@ -87,7 +87,14 @@ import {
   type RowKind,
   type TrailState,
 } from "./transcript";
-import { scrollBy, scrollbar, sliceLines, viewport } from "./scroll";
+import {
+  isMouseInput,
+  scrollBy,
+  scrollbar,
+  sliceLines,
+  viewport,
+  wheelDelta,
+} from "./scroll";
 import {
   formatElapsed,
   oneLine,
@@ -587,12 +594,23 @@ export function App({
     [appendStream, finishStream, nextRowId, openApproval, pushRow, refreshTodo, tr],
   );
 
-  // Full-screen alternate buffer: Ink keeps drawing as usual, but into the
-  // alternate screen, and the operator's scrollback is restored on exit.
+  // Full-screen alternate buffer + SGR mouse reporting: Ink keeps drawing as
+  // usual into the alternate screen, wheel events scroll the transcript, and
+  // both mouse reporting and the operator's scrollback are restored on exit.
   useEffect(() => {
-    stdout.write("\u001b[?1049h\u001b[H");
+    const enter = "\u001b[?1049h\u001b[H\u001b[?1000h\u001b[?1006h";
+    const leave = "\u001b[?1006l\u001b[?1000l\u001b[?1049l";
+    let restored = false;
+    const restore = () => {
+      if (restored) return;
+      restored = true;
+      stdout.write(leave);
+    };
+    stdout.write(enter);
+    process.on("exit", restore);
     return () => {
-      stdout.write("\u001b[?1049l");
+      process.off("exit", restore);
+      restore();
     };
   }, [stdout]);
 
@@ -1348,6 +1366,21 @@ export function App({
   const bar = scrollbar(totalLines, viewHeight, effectiveOffset);
 
   useInput((chunk, key) => {
+    // Route SGR mouse-wheel ticks (and swallow clicks/drags) before overlays
+    // and text insertion so wheel ticks scroll even while an overlay is open
+    // and mouse escape sequences never leak into inputs.
+    const wheel = wheelDelta(chunk);
+    if (wheel !== null) {
+      if (wheel !== 0) {
+        const next = scrollBy(totalLines, viewHeight, effectiveOffset, wheel);
+        setScrollOffset(next);
+        setPinnedToBottom(next >= view.maxOffset);
+      }
+      return;
+    }
+    if (isMouseInput(chunk)) {
+      return;
+    }
     // Approval owns input while a gate is open: it is the decision the turn
     // is actually blocked on, and a clarify must not make it unreachable.
     if (pending) {
