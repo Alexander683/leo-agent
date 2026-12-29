@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,35 +54,136 @@ def new_id() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def _pid_alive(pid: Any) -> bool:
-    """Best-effort liveness check; a receipt must never raise on a bad pid."""
+def _positive_int(raw: Any) -> int | None:
     try:
-        value = int(pid or 0)
+        value = int(raw or 0)
     except (TypeError, ValueError):
-        return False
-    if value <= 0:
-        return False
+        return None
+    return value if value > 0 else None
+
+
+_DARWIN_PROC_PIDINFO: Any | None = None
+
+
+def _darwin_start_time(pid: int) -> str | None:
+    """Process start time (``sec.usec``) on macOS via ``libproc.proc_pidinfo``."""
+    global _DARWIN_PROC_PIDINFO
+    try:
+        import ctypes
+
+        if _DARWIN_PROC_PIDINFO is None:
+            libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+            fn = libproc.proc_pidinfo
+            fn.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                ctypes.c_void_p, ctypes.c_int,
+            ]
+            fn.restype = ctypes.c_int
+            _DARWIN_PROC_PIDINFO = fn
+        # struct proc_bsdinfo (PROC_PIDTBSDINFO = 3, 136 bytes on 64-bit macOS):
+        # pbi_start_tvsec (uint64) at offset 120, pbi_start_tvusec (uint64) at 128.
+        buf = ctypes.create_string_buffer(136)
+        if _DARWIN_PROC_PIDINFO(pid, 3, 0, buf, 136) != 136:
+            return None
+        sec = ctypes.c_uint64.from_buffer(buf, 120).value
+        usec = ctypes.c_uint64.from_buffer(buf, 128).value
+        return f"{sec}.{usec:06d}"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _process_start_time(pid: Any) -> str | None:
+    """Best-effort OS start-time token for ``pid``, or ``None`` if unavailable."""
+    value = _positive_int(pid)
+    if value is None:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{value}/stat", "rb") as fh:
+                stat = fh.read()
+            # comm may contain spaces/parens; fields after the last ')' start
+            # at state (field 3), so starttime (field 22) is index 19.
+            rest = stat.rsplit(b")", 1)[1].split()
+            token = rest[19].decode()
+            return token or None
+        except (OSError, IndexError, ValueError):
+            return None
+    if sys.platform == "darwin":
+        return _darwin_start_time(value)
+    if sys.platform == "win32":  # pragma: no cover - Windows only
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, value)
+            if not handle:
+                return None
+            try:
+                creation = wintypes.FILETIME()
+                exit_time = wintypes.FILETIME()
+                kernel_time = wintypes.FILETIME()
+                user_time = wintypes.FILETIME()
+                if not kernel32.GetProcessTimes(
+                    handle, ctypes.byref(creation), ctypes.byref(exit_time),
+                    ctypes.byref(kernel_time), ctypes.byref(user_time),
+                ):
+                    return None
+                return str((creation.dwHighDateTime << 32) | creation.dwLowDateTime)
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _pid_exists(value: int) -> tuple[bool, bool]:
+    """Return ``(exists, permission_denied)`` for a positive ``value``."""
     if value == os.getpid():
-        return True
+        return True, False
     if os.name == "nt":  # pragma: no cover - Windows only
         import ctypes
 
         handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, value)
         if not handle:
-            return False
+            return False, False
         try:
-            return ctypes.windll.kernel32.WaitForSingleObject(handle, 0) == 0x102
+            return ctypes.windll.kernel32.WaitForSingleObject(handle, 0) == 0x102, False
         finally:
             ctypes.windll.kernel32.CloseHandle(handle)
     try:
         os.kill(value, 0)
     except ProcessLookupError:
-        return False
+        return False, False
     except PermissionError:
-        return True
+        return True, True
     except OSError:
+        return False, False
+    return True, False
+
+
+def _pid_alive(pid: Any, expected_start: str | None = None) -> bool:
+    """Best-effort liveness check; compares start time when recorded to resist pid reuse."""
+    value = _positive_int(pid)
+    if value is None:
         return False
-    return True
+    alive, foreign = _pid_exists(value)
+    if not alive:
+        return False
+    expected = (
+        expected_start.strip()
+        if isinstance(expected_start, str) and expected_start.strip()
+        else None
+    )
+    if expected is None:
+        return True
+    actual = _process_start_time(value)
+    if actual is not None:
+        return actual == expected
+    if foreign:
+        return False
+    still_alive, _ = _pid_exists(value)
+    return still_alive
 
 
 def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
@@ -125,19 +227,29 @@ class Receipt:
 
     def owners(self) -> list[int]:
         """Pids that keep this receipt legitimately ``running``."""
-        result: list[int] = []
-        for key in ("pid", "supervisor_pid"):
-            try:
-                value = int(self.data.get(key) or 0)
-            except (TypeError, ValueError):
-                value = 0
-            if value > 0:
-                result.append(value)
+        return [pid for pid, _ in self.owner_identities()]
+
+    def owner_identities(self) -> list[tuple[int, str | None]]:
+        """``(pid, started_at)`` pairs for processes that keep this receipt ``running``."""
+        result: list[tuple[int, str | None]] = []
+        for pid_key, start_key in (
+            ("pid", "pid_started_at"),
+            ("supervisor_pid", "supervisor_started_at"),
+        ):
+            value = _positive_int(self.data.get(pid_key))
+            if value is not None:
+                raw_start = self.data.get(start_key)
+                started_at = (
+                    raw_start.strip()
+                    if isinstance(raw_start, str) and raw_start.strip()
+                    else None
+                )
+                result.append((value, started_at))
         return result
 
     def has_live_owner(self) -> bool:
-        """True if at least one recorded owning pid is still alive."""
-        return any(_pid_alive(pid) for pid in self.owners())
+        """True if at least one recorded owning process is still alive."""
+        return any(_pid_alive(pid, started_at) for pid, started_at in self.owner_identities())
 
     def display(self) -> dict[str, Any]:
         """A copy with a dead ``running`` attempt shown as ``interrupted``.
@@ -210,6 +322,18 @@ class Receipt:
         return self._save()
 
     def update(self, **fields: Any) -> bool:
+        for pid_key, start_key in (
+            ("pid", "pid_started_at"),
+            ("supervisor_pid", "supervisor_started_at"),
+            ("baseline_pid", "baseline_pid_started_at"),
+        ):
+            if pid_key in fields and start_key not in fields:
+                raw_pid = fields[pid_key]
+                fields[start_key] = (
+                    _process_start_time(raw_pid)
+                    if _positive_int(raw_pid) is not None
+                    else None
+                )
         self.data.update(fields)
         return self._save()
 
@@ -286,10 +410,17 @@ class ReceiptStore:
         from_commit: str,
         to_commit: str,
         pid: int | None = None,
+        pid_started_at: str | None = None,
         now: datetime | None = None,
     ) -> Receipt:
         moment = now or utcnow()
         receipt_id = new_id()
+        owner_pid = os.getpid() if pid is None else int(pid)
+        owner_start = (
+            pid_started_at
+            if pid_started_at is not None
+            else _process_start_time(owner_pid)
+        )
         data: dict[str, Any] = {
             "id": receipt_id,
             "started_at": iso(moment),
@@ -306,9 +437,11 @@ class ReceiptStore:
             "rolled_back": False,
             # Extra bookkeeping fields: a running receipt is only
             # "interrupted" when every process that could still finish it is
-            # gone, and that needs the pids on disk.
-            "pid": os.getpid() if pid is None else int(pid),
+            # gone, and that needs the pids and start times on disk.
+            "pid": owner_pid,
+            "pid_started_at": owner_start,
             "supervisor_pid": None,
+            "supervisor_started_at": None,
         }
         path = self.directory / f"{utc_stamp(moment)}-{receipt_id}.json"
         receipt = Receipt(self, path, data)
@@ -351,12 +484,23 @@ def iter_steps(receipt: Receipt) -> Iterable[dict[str, Any]]:
             yield step
 
 
-def _positive_int(raw: Any) -> int | None:
-    try:
-        value = int(raw or 0)
-    except (TypeError, ValueError):
-        return None
-    return value if value > 0 else None
+def _same_process(
+    actual_pid: int | None,
+    recorded_pid: int | None,
+    recorded_start: Any,
+) -> bool:
+    """True when ``actual_pid`` cannot be distinguished from ``recorded_pid``."""
+    if actual_pid is None or recorded_pid is None or actual_pid != recorded_pid:
+        return False
+    expected = (
+        recorded_start.strip()
+        if isinstance(recorded_start, str) and recorded_start.strip()
+        else None
+    )
+    if expected is None:
+        return True
+    actual_start = _process_start_time(actual_pid)
+    return actual_start is None or actual_start == expected
 
 
 def reconcile_dead_receipt(
@@ -421,11 +565,17 @@ def reconcile_dead_receipt(
         baseline_pid = _positive_int(fresh.data.get("baseline_pid"))
         actual_pid = _positive_int(serving_pid)
         updater_pid = _positive_int(fresh.data.get("pid"))
+        same_as_baseline = _same_process(
+            actual_pid, baseline_pid, fresh.data.get("baseline_pid_started_at"),
+        )
+        same_as_updater = _same_process(
+            actual_pid, updater_pid, fresh.data.get("pid_started_at"),
+        )
         new_process = bool(
             healthy
             and actual_pid is not None
-            and (baseline_pid is None or actual_pid != baseline_pid)
-            and (updater_pid is None or actual_pid != updater_pid)
+            and not same_as_baseline
+            and not same_as_updater
         )
 
         if restarted and on_target and new_process:
@@ -471,7 +621,7 @@ def reconcile_dead_receipt(
                 and on_target
                 and healthy
                 and actual_pid is not None
-                and (actual_pid == baseline_pid or actual_pid == updater_pid)
+                and (same_as_baseline or same_as_updater)
             ):
                 reason = f"old process still answering health (pid={actual_pid})"
             elif restarted and on_target and healthy:

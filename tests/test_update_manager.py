@@ -1640,3 +1640,130 @@ def test_app_health_payload_carries_process_pid(tmp_path):
     payload = asyncio.run(app.health())
     assert payload["pid"] == os.getpid()
     assert verify.health_pid(payload) == os.getpid()
+
+
+def test_receipt_records_process_start_times_and_clears_on_reset(tmp_path):
+    from leo.update.receipt import _process_start_time
+
+    expected = _process_start_time(os.getpid())
+    assert expected is not None and expected != ""
+
+    store = ReceiptStore(tmp_path / "home")
+    receipt = store.create(branch="main", from_commit="a" * 40, to_commit="b" * 40)
+    assert receipt.data["pid"] == os.getpid()
+    assert receipt.data["pid_started_at"] == expected
+    assert receipt.data["supervisor_pid"] is None
+    assert receipt.data["supervisor_started_at"] is None
+
+    receipt.update(supervisor_pid=os.getpid(), baseline_pid=os.getpid())
+    assert receipt.data["supervisor_started_at"] == expected
+    assert receipt.data["baseline_pid_started_at"] == expected
+
+    receipt.update(supervisor_pid=None)
+    assert receipt.data["supervisor_pid"] is None
+    assert receipt.data["supervisor_started_at"] is None
+
+
+def test_pid_reuse_detected_by_start_time_mismatch(tmp_path, monkeypatch):
+    from leo.update.receipt import _pid_alive, _process_start_time, reconcile_dead_receipt
+
+    current_start = _process_start_time(os.getpid())
+    assert current_start is not None
+    stale_start = f"{current_start}-previous-incarnation"
+
+    # Same live pid, mismatched start time -> reused pid, NOT alive.
+    assert _pid_alive(os.getpid(), stale_start) is False
+    assert _pid_alive(os.getpid(), current_start) is True
+    assert _pid_alive(os.getpid(), None) is True
+
+    # Receipt whose updater and supervisor pids were reused by unrelated live processes
+    # must be treated as dead/interrupted and eligible for reconciliation.
+    store = ReceiptStore(tmp_path / "home")
+    reused = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40,
+        pid=os.getpid(), pid_started_at=stale_start,
+    )
+    reused.update(
+        restarted=True,
+        supervisor_pid=os.getpid(),
+        supervisor_started_at=stale_start,
+        baseline_pid=1234,
+    )
+    assert reused.has_live_owner() is False
+    assert reused.display()["outcome"] == "interrupted"
+    assert reconcile_dead_receipt(
+        reused, current_commit="b" * 40, healthy=True, serving_pid=5678,
+    ) is True
+    assert store.load(reused.path).outcome == "success"
+    assert store.load(reused.path).data["verified"] is True
+
+    # Matching start time keeps the receipt alive and prevents premature reconciliation.
+    live = store.create(branch="main", from_commit="a" * 40, to_commit="b" * 40)
+    live.update(restarted=True, supervisor_pid=os.getpid())
+    assert live.has_live_owner() is True
+    assert live.display()["outcome"] == "running"
+    assert reconcile_dead_receipt(
+        live, current_commit="b" * 40, healthy=True, serving_pid=5678,
+    ) is False
+
+    # Legacy receipt without recorded start times stays backwards-compatible.
+    legacy = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40,
+        pid=os.getpid(), pid_started_at="",
+    )
+    legacy.update(supervisor_pid=None, supervisor_started_at=None)
+    assert legacy.has_live_owner() is True
+
+    # Foreign process (PermissionError from os.kill) whose start time cannot be read
+    # cannot match our recorded start time.
+    monkeypatch.setattr("leo.update.receipt._pid_exists", lambda _v: (True, True))
+    monkeypatch.setattr("leo.update.receipt._process_start_time", lambda _v: None)
+    assert _pid_alive(4242, stale_start) is False
+
+
+def test_reconcile_recognizes_reused_baseline_pid_as_new_process(tmp_path):
+    from leo.update.receipt import _process_start_time, reconcile_dead_receipt
+
+    current_start = _process_start_time(os.getpid())
+    assert current_start is not None
+    old_start = f"{current_start}-old"
+
+    store = ReceiptStore(tmp_path / "home")
+
+    # Reused baseline_pid (different start time) -> recognized as a new serving process.
+    reused_baseline = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    reused_baseline.update(
+        restarted=True,
+        supervisor_pid=99999999,
+        baseline_pid=os.getpid(),
+        baseline_pid_started_at=old_start,
+    )
+    assert reconcile_dead_receipt(
+        reused_baseline,
+        current_commit="b" * 40,
+        healthy=True,
+        serving_pid=os.getpid(),
+    ) is True
+    assert store.load(reused_baseline.path).outcome == "success"
+    assert store.load(reused_baseline.path).data["verified"] is True
+
+    # Same baseline_pid AND same start time -> still rejected as old process answering health.
+    same_baseline = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    same_baseline.update(
+        restarted=True,
+        supervisor_pid=99999999,
+        baseline_pid=os.getpid(),
+        baseline_pid_started_at=current_start,
+    )
+    assert reconcile_dead_receipt(
+        same_baseline,
+        current_commit="b" * 40,
+        healthy=True,
+        serving_pid=os.getpid(),
+    ) is True
+    assert store.load(same_baseline.path).outcome == "failed"
+    assert store.load(same_baseline.path).data["verified"] is False
