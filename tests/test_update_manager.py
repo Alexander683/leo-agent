@@ -1508,3 +1508,16 @@ def test_notices_deliver_reconciles_dead_supervisor_new_vs_old_pid(tmp_path, mon
     assert reloaded.data["snapshots_pruned"] == 2
     assert [p for p in copies if p.exists()] == copies[-2:]
     assert len(sent) == 1 and "passed the health check" in sent[0][1]
+
+
+def test_app_health_payload_carries_process_pid(tmp_path):
+    import asyncio
+    import os
+    from leo.config import Settings
+    from leo.core.app import LeoApp
+    from leo.update import verify
+
+    app = LeoApp(Settings(db_path=tmp_path / "leo.db"))
+    payload = asyncio.run(app.health())
+    assert payload["pid"] == os.getpid()
+    assert verify.health_pid(payload) == os.getpid()

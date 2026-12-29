@@ -68,7 +68,7 @@ async def deliver(adapters, *, health_probe=None) -> None:
                 # If the detached verifier died without recording a verdict,
                 # probe /health so verification still requires proof that a new
                 # serving process (distinct from baseline_pid) is answering.
-                payload = (health_probe or verify.probe_health)()
+                payload = await asyncio.to_thread(health_probe or verify.probe_health)
                 serving_pid = verify.health_pid(payload)
                 serving_version = verify.health_version(payload)
                 if serving_version is None and serving_pid == os.getpid():
