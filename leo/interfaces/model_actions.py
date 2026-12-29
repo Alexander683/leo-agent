@@ -64,6 +64,13 @@ def persist_default_provider(provider: str) -> tuple[bool, str | None]:
 _UNSET = object()
 
 
+def _provider_configured(provider: Any) -> bool:
+    """True when enabled and either no ``api_key_env`` is required or it is set."""
+    enabled = bool(getattr(provider, "enabled", True))
+    key_env = str(getattr(provider, "api_key_env", None) or "").strip()
+    return enabled and (not key_env or bool(os.environ.get(key_env)))
+
+
 async def model_catalog(app: Any, conversation_id: str | None = None) -> dict[str, Any]:
     """Provider rows, the live default, and the effort vocabulary.
 
@@ -151,6 +158,7 @@ async def model_catalog(app: Any, conversation_id: str | None = None) -> dict[st
             "model": str(getattr(provider, "model", "") or ""),
             "kind": str(getattr(provider, "kind", "") or ""),
             "enabled": bool(getattr(provider, "enabled", True)),
+            "configured": _provider_configured(provider),
             "reasoning_effort": provider_effort,
             "effective_effort": effective,
             "effective_source": source,
