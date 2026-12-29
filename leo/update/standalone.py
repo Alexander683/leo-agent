@@ -35,7 +35,7 @@ from .manager import SCHEMA_FILES, snapshot_needed
 from .progress import stage
 from .receipt import ReceiptStore, utcnow
 from .rotation import _prune
-from .snapshot import KEEP_DEFAULT, snapshot_database
+from .snapshot import KEEP_DEFAULT, snapshot_database, snapshot_dir
 
 RELEASES_API = "https://api.github.com/repos/shoaibyazdani/leo-agent/releases/latest"
 ARCHIVE_URL = "https://github.com/shoaibyazdani/leo-agent/archive/refs/tags/{tag}.tar.gz"
@@ -557,8 +557,9 @@ def _apply_locked(**kw: Any) -> StandaloneReport:
         _terminate(supervisor.pid)
         receipt.update(supervisor_pid=None)
         receipt.step("verify", "cancelled", "no restart was scheduled", now=now)
-    if snapshot_path is not None:
-        removed = _prune(snapshot_path.parent, kw["snapshot_keep"], snapshot_path)
+    if snapshot_path is not None or not kw["no_snapshot"]:
+        directory = snapshot_path.parent if snapshot_path is not None else snapshot_dir(home)
+        removed = _prune(directory, kw["snapshot_keep"], snapshot_path)
         receipt.update(snapshots_pruned=len(removed), pruned_snapshot_names=removed)
     receipt.finish("success", now=now, verified=False)
     if restarted:

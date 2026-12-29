@@ -8,12 +8,27 @@ import os
 import time
 from pathlib import Path
 
-from .. import db
+from .. import __version__, db
 from ..contracts import current_turn_context, utcnow
-from .receipt import ReceiptStore
+from .receipt import ReceiptStore, reconcile_dead_receipt
 
 _LOG = logging.getLogger(__name__)
 _PREFIX = "update.notice."
+
+
+def _current_commit(root: Path) -> str | None:
+    if not (root / ".git").exists():
+        return None
+    import subprocess
+
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root, capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.strip() or None if done.returncode == 0 else None
 
 
 async def remember(receipt_id: str) -> None:
@@ -33,7 +48,9 @@ async def deliver(adapters) -> None:
     """Gateway and worker share the database and the update receipt directory."""
     try:
         rows = await db.fetchall("SELECT key,value FROM kv WHERE key GLOB 'update.notice.*' LIMIT 10")
-        store = ReceiptStore(Path(os.getenv("LEO_HOME") or Path.home() / ".config" / "leo"))
+        home = Path(os.getenv("LEO_HOME") or Path.home() / ".config" / "leo")
+        store = ReceiptStore(home)
+        install_root = Path(os.getenv("LEO_INSTALL_ROOT") or Path(__file__).resolve().parents[2])
         for row in rows:
             key, value = row["key"], row["value"]
             dest = json.loads(value)
@@ -46,6 +63,16 @@ async def deliver(adapters) -> None:
             rid = key[len(_PREFIX):]
             path = store.path_for(rid)
             receipt = store.load(path) if path else None
+            if receipt and receipt.id == rid and receipt.outcome == "running" and not receipt.has_live_owner():
+                # This process is up and polling: if the detached verifier died
+                # without recording a verdict, reconcile the receipt on disk.
+                reconcile_dead_receipt(
+                    receipt,
+                    current_commit=_current_commit(install_root),
+                    current_version=__version__,
+                    healthy=True,
+                    home=home,
+                )
             if not receipt or receipt.id != rid or receipt.outcome == "running":
                 continue
             version = receipt.data.get("to_version")

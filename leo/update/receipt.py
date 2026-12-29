@@ -135,6 +135,10 @@ class Receipt:
                 result.append(value)
         return result
 
+    def has_live_owner(self) -> bool:
+        """True if at least one recorded owning pid is still alive."""
+        return any(_pid_alive(pid) for pid in self.owners())
+
     def display(self) -> dict[str, Any]:
         """A copy with a dead ``running`` attempt shown as ``interrupted``.
 
@@ -142,7 +146,7 @@ class Receipt:
         is gone. Every reader (status, history) gets the same honest answer.
         """
         shown = dict(self.data)
-        if self.outcome == "running" and not any(_pid_alive(pid) for pid in self.owners()):
+        if self.outcome == "running" and not self.has_live_owner():
             shown["outcome"] = "interrupted"
             shown["interrupted"] = True
         return shown
@@ -345,3 +349,81 @@ def iter_steps(receipt: Receipt) -> Iterable[dict[str, Any]]:
     for step in receipt.data.get("steps") or []:
         if isinstance(step, dict):
             yield step
+
+
+def reconcile_dead_receipt(
+    receipt: Receipt,
+    *,
+    current_commit: str | None = None,
+    current_version: str | None = None,
+    healthy: bool = False,
+    home: Path | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """Close a ``running`` receipt on disk whose owning processes have died.
+
+    When the detached verifier supervisor exits unexpectedly (for instance on
+    SIGKILL during a service restart), the receipt would otherwise remain
+    ``outcome: running, verified: false`` forever and deferred snapshot pruning
+    would never run. Returns ``True`` when the receipt was finalized.
+    """
+    if receipt.outcome != "running" or receipt.has_live_owner():
+        return False
+    if receipt.path.name == LATEST_NAME:
+        canonical = receipt.store.path_for(receipt.id)
+        if canonical is not None:
+            receipt.path = canonical
+
+    restarted = bool(receipt.data.get("restarted"))
+    standalone = receipt.data.get("install_kind") == "standalone"
+    if standalone:
+        target = str(receipt.data.get("to_version") or "")
+        previous = str(receipt.data.get("from_version") or "")
+        actual = str(current_version or "")
+    else:
+        target = str(receipt.data.get("to_commit") or "")
+        previous = str(receipt.data.get("from_commit") or "")
+        actual = str(current_commit or "")
+
+    on_target = bool(target and actual and actual == target)
+    on_previous = bool(previous and actual and actual == previous and actual != target)
+
+    if restarted and on_target and healthy:
+        removed: list[str] = []
+        keep = receipt.data.get("snapshot_keep")
+        if home is not None and type(keep) is int and 1 <= keep <= 100:
+            from .rotation import _prune
+
+            directory = Path(home) / "update-snapshots"
+            rollback_name = receipt.data.get("rollback_name")
+            current = (directory / rollback_name) if isinstance(rollback_name, str) and rollback_name else None
+            removed = _prune(directory, keep, current)
+        pruned_note = f"; pruned {len(removed)} snapshot(s): {', '.join(removed)}" if removed else ""
+        label = actual if standalone else _short(actual)
+        receipt.step(
+            "verify", "healthy",
+            f"reconciled after supervisor exit: running target {label}{pruned_note}",
+            now=now,
+        )
+        receipt.finish(
+            "success", now=now, verified=True,
+            snapshots_pruned=len(removed), pruned_snapshot_names=removed,
+        )
+        _log.info("Reconciled dead-supervisor receipt %s as verified (%s)", receipt.id, label)
+        return True
+
+    rolled_back = bool(receipt.data.get("rolled_back") or (restarted and on_previous))
+    reason = ("rolled back to previous version" if rolled_back
+              else "target version not confirmed healthy" if restarted
+              else "updater exited before restart")
+    receipt.step(
+        "verify", "failed",
+        f"reconciled after supervisor exit: {reason}",
+        now=now,
+    )
+    receipt.finish(
+        "failed", now=now, verified=False, rolled_back=rolled_back,
+        snapshots_pruned=0, pruned_snapshot_names=[],
+    )
+    _log.warning("Reconciled dead-supervisor receipt %s as failed (%s)", receipt.id, reason)
+    return True

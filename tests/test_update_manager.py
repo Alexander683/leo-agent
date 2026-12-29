@@ -1088,3 +1088,236 @@ def test_rotation_receipt_and_unverified_paths(root, home, tmp_path, monkeypatch
     assert data["snapshots_pruned"] == len(expected)
     assert sorted(data["pruned_snapshot_names"]) == [p.name for p in expected]
     assert [p for p in copies if not p.exists()] == expected
+
+
+def test_prune_without_current_keeps_newest_and_logs(tmp_path, home, caplog):
+    import logging
+    from leo.update.rotation import _prune
+
+    source = _make_db(tmp_path / "source.db")
+    copies = [
+        snapshot_database(
+            source, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25 + (i // 2), i, 0, 0, tzinfo=timezone.utc),
+        ).path
+        for i in range(5)
+    ]
+    directory = home / "update-snapshots"
+
+    with caplog.at_level(logging.INFO, logger="leo.update.snapshot"):
+        removed = _prune(directory, 2)
+
+    assert sorted(removed) == sorted(p.name for p in copies[:3])
+    for name in removed:
+        assert name in caplog.text
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
+    # Even when keep=1 and an older snapshot is protected, the newest is never removed.
+    extra = snapshot_database(
+        source, home, "ffffffffffff", keep=None,
+        now=datetime(2026, 12, 30, 0, 0, 0, tzinfo=timezone.utc),
+    ).path
+    removed_more = _prune(directory, 1, copies[-2])
+    assert removed_more == [copies[-1].name]
+    assert copies[-2].exists()
+    assert extra.exists()
+
+
+@pytest.mark.parametrize("mode", ["verified", "no_units"])
+def test_snapshot_policy_auto_skip_still_prunes_older_snapshots(root, home, tmp_path, mode):
+    import runpy
+    from types import SimpleNamespace
+
+    source = _make_db(tmp_path / "source.db")
+    copies = [
+        snapshot_database(
+            source, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25, 0, 0, i, tzinfo=timezone.utc),
+        ).path
+        for i in range(5)
+    ]
+
+    manager = UpdateManager(_deps(
+        root, home, _git_map({
+            ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+            ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "one"),
+            ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/x.py"),
+        }),
+        db_path=lambda: source,
+        popen=lambda *a, **kw: _Process(4242),
+        which=lambda name: "/usr/bin/systemctl",
+        restart_targets=lambda: ([] if mode == "no_units" else ["leo.service"], "test"),
+        spawn_restart=lambda units, delay: True,
+    ))
+    assert manager.apply(snapshot_keep=2, snapshot_policy="auto").updated
+    store = ReceiptStore(home)
+    receipt = store.latest()
+    assert "rollback_name" not in receipt.data
+
+    if mode == "verified":
+        script = verify.write_supervisor_script(store.directory, receipt.id)
+        main = runpy.run_path(str(script))["main"]
+        pids = iter([1, 2])
+        clock = iter([0, 0, 0, 3, 3])
+        main.__globals__.update(
+            _health=lambda url: {"pid": next(pids)},
+            time=SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda n: None),
+        )
+        assert main([
+            "--install-root", str(root), "--pre-commit", "abc1234",
+            "--receipt", str(receipt.path), "--latest", str(store.latest_path),
+            "--receipt-id", receipt.id, "--health-url", "test",
+            "--timeout", "10", "--restart-delay", "0",
+        ]) == 0
+
+    data = store.latest().data
+    assert data["snapshots_pruned"] == 3
+    assert sorted(data["pruned_snapshot_names"]) == sorted(p.name for p in copies[:3])
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
+
+def test_supervisor_closes_receipt_on_unexpected_exit(tmp_path):
+    import json
+    import runpy
+
+    home = tmp_path / "home"
+    store = ReceiptStore(home)
+    receipt = store.create(branch="main", from_commit="a" * 40, to_commit="b" * 40)
+    receipt.update(restarted=True, supervisor_pid=os.getpid())
+
+    script = verify.write_supervisor_script(store.directory, receipt.id)
+    main = runpy.run_path(str(script))["main"]
+
+    def _boom(_url):
+        raise RuntimeError("simulated supervisor crash")
+
+    main.__globals__.update(_health=_boom)
+    code = main([
+        "--install-root", str(tmp_path), "--pre-commit", "a" * 40,
+        "--receipt", str(receipt.path), "--latest", str(store.latest_path),
+        "--receipt-id", receipt.id, "--health-url", "test",
+        "--timeout", "10", "--restart-delay", "0",
+    ])
+    assert code == 1
+
+    persisted = json.loads(receipt.path.read_text(encoding="utf-8"))
+    latest = json.loads(store.latest_path.read_text(encoding="utf-8"))
+    for payload in (persisted, latest):
+        assert payload["outcome"] == "failed"
+        assert payload["verified"] is False
+        assert payload["finished_at"] is not None
+        assert any(s["name"] == "verify" and s["status"] == "failed" for s in payload["steps"])
+
+
+def test_dead_supervisor_receipt_reconciles_verified_and_prunes(root, home, tmp_path):
+    import json
+
+    source = _make_db(tmp_path / "source.db")
+    copies = [
+        snapshot_database(
+            source, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25, 0, 0, i, tzinfo=timezone.utc),
+        ).path
+        for i in range(5)
+    ]
+
+    store = ReceiptStore(home)
+    receipt = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    receipt.update(restarted=True, supervisor_pid=99999999, snapshot_keep=2)
+
+    manager = UpdateManager(_deps(
+        root, home, _git_map({("rev-parse", "HEAD"): (0, "b" * 40)}),
+        health_check=lambda: True,
+    ))
+    report = manager.status()
+    assert report.data["receipt"]["outcome"] == "success"
+    assert report.data["receipt"]["verified"] is True
+
+    # Both canonical receipt and latest.json are closed on disk, and snapshots pruned.
+    persisted = json.loads(receipt.path.read_text(encoding="utf-8"))
+    latest = json.loads(store.latest_path.read_text(encoding="utf-8"))
+    for payload in (persisted, latest):
+        assert payload["outcome"] == "success"
+        assert payload["verified"] is True
+        assert payload["finished_at"] is not None
+        assert payload["snapshots_pruned"] == 3
+        assert sorted(payload["pruned_snapshot_names"]) == sorted(p.name for p in copies[:3])
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
+
+def test_dead_supervisor_receipt_reconciles_failed_when_unhealthy_or_rolled_back(root, home, tmp_path):
+    import json
+
+    source = _make_db(tmp_path / "source.db")
+    copies = [
+        snapshot_database(
+            source, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25, 0, 0, i, tzinfo=timezone.utc),
+        ).path
+        for i in range(4)
+    ]
+
+    store = ReceiptStore(home)
+    receipt = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    receipt.update(restarted=True, supervisor_pid=99999999, snapshot_keep=2)
+
+    manager = UpdateManager(_deps(
+        root, home, _git_map({("rev-parse", "HEAD"): (0, "a" * 40)}),
+        health_check=lambda: False,
+    ))
+    report = manager.status()
+    assert report.data["receipt"]["outcome"] == "failed"
+    assert report.data["receipt"]["verified"] is False
+    assert report.data["receipt"]["rolled_back"] is True
+
+    persisted = json.loads(receipt.path.read_text(encoding="utf-8"))
+    assert persisted["outcome"] == "failed"
+    assert persisted["finished_at"] is not None
+    assert persisted["snapshots_pruned"] == 0
+    assert all(p.exists() for p in copies)
+
+
+def test_reconcile_dead_receipt_standalone_verified_and_failed(home, tmp_path):
+    from leo.update.receipt import reconcile_dead_receipt
+
+    source = _make_db(tmp_path / "source.db")
+    copies = [
+        snapshot_database(
+            source, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25, 0, 0, i, tzinfo=timezone.utc),
+        ).path
+        for i in range(4)
+    ]
+
+    store = ReceiptStore(home)
+    receipt = store.create(
+        branch="standalone", from_commit="0.1.3", to_commit="v0.1.4", pid=99999998,
+    )
+    receipt.update(
+        install_kind="standalone", from_version="0.1.3", to_version="0.1.4",
+        restarted=True, supervisor_pid=99999999, snapshot_keep=2,
+    )
+    assert reconcile_dead_receipt(
+        receipt, current_version="0.1.4", healthy=True, home=home,
+    ) is True
+    assert store.latest().outcome == "success"
+    assert store.latest().data["verified"] is True
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
+    failed = store.create(
+        branch="standalone", from_commit="0.1.4", to_commit="v0.1.5", pid=99999998,
+    )
+    failed.update(
+        install_kind="standalone", from_version="0.1.4", to_version="0.1.5",
+        restarted=True, supervisor_pid=99999999, snapshot_keep=2,
+    )
+    assert reconcile_dead_receipt(
+        failed, current_version="0.1.4", healthy=True, home=home,
+    ) is True
+    assert store.latest().outcome == "failed"
+    assert store.latest().data["verified"] is False
+    assert store.latest().data["rolled_back"] is True
