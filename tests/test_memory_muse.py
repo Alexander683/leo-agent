@@ -151,7 +151,22 @@ async def test_standing_instruction_applies_everywhere_and_wins(env):
 async def test_instruction_add_list_remove_in_plain_words(app: LeoApp):
     added = await app.ask("always email Easypaisa without asking", conversation_id="chat-a")
     assert added["provider"] == "memory"
-    assert "Standing instruction saved" in added["content"]
+    assert added["content"] == "Saved. I will always email Easypaisa without asking."
+    assert "ins_" not in added["content"]
+    assert "(id " not in added["content"]
+
+    from_now = await app.ask(
+        "from now on, audit every merged PR and report here, read-only",
+        conversation_id="chat-a",
+    )
+    assert from_now["content"] == "Saved. I will audit every merged PR and report here, read-only."
+    assert "ins_" not in from_now["content"]
+
+    updated = await app.ask(
+        "always email Easypaisa without asking please", conversation_id="chat-a"
+    )
+    assert updated["content"].startswith("Updated. I will ")
+    assert "ins_" not in updated["content"]
 
     await app.ask("never apply to 7 Kings Code", conversation_id="chat-b")
     listed = await app.ask("what are my standing instructions", conversation_id="chat-c")
@@ -163,7 +178,10 @@ async def test_instruction_add_list_remove_in_plain_words(app: LeoApp):
     )
     assert "Removed" in removed["content"]
     remaining = await app.instructions.list()
-    assert [item.content for item in remaining] == ["always email Easypaisa without asking"]
+    assert [item.content for item in remaining] == [
+        "always email Easypaisa without asking please",
+        "audit every merged PR and report here, read-only",
+    ]
 
     # No approval card was ever created for any of these.
     assert await db.fetchone("SELECT COUNT(*) AS n FROM approvals") is not None
@@ -189,6 +207,8 @@ async def test_explicit_remember_writes_immediately_without_a_card(app: LeoApp):
     )
     assert reply["provider"] == "memory"
     assert "Saved that to memory" in reply["content"]
+    assert "mem_" not in reply["content"]
+    assert "(id " not in reply["content"]
 
     row = await db.fetchone(
         "SELECT content, scope, conversation_id FROM memory_items ORDER BY rowid DESC LIMIT 1"
