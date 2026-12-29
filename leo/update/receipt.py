@@ -373,9 +373,11 @@ def reconcile_dead_receipt(
 
     Guards concurrent reconcilers across processes with a lock and disk re-read
     so only the first closer prunes snapshots and writes the final verdict.
-    Following the honesty rule in :mod:`leo.update.verify`, marking an update
-    ``verified`` requires positive proof that a different serving process than
-    ``baseline_pid`` is now answering healthy on the target commit/version.
+    When ``baseline_pid`` is recorded, marking an update ``verified`` requires
+    a healthy serving process with a different pid; when ``baseline_pid`` is
+    missing (e.g. a receipt created before pre-update pid capture), a healthy
+    process on the target commit/version (not matching the dead updater pid)
+    still verifies rather than sending a false failure alarm.
     """
     if receipt.outcome != "running" or receipt.has_live_owner():
         return False
@@ -422,8 +424,7 @@ def reconcile_dead_receipt(
         new_process = bool(
             healthy
             and actual_pid is not None
-            and baseline_pid is not None
-            and actual_pid != baseline_pid
+            and (baseline_pid is None or actual_pid != baseline_pid)
             and (updater_pid is None or actual_pid != updater_pid)
         )
 
@@ -445,11 +446,12 @@ def reconcile_dead_receipt(
                 f"; pruned {len(removed)} snapshot(s): {', '.join(removed)}"
                 if removed else ""
             )
+            pid_note = f" (pid={actual_pid})" if actual_pid is not None else ""
             label = actual if standalone else _short(actual)
             fresh.step(
                 "verify", "healthy",
-                f"reconciled after supervisor exit: running target {label} "
-                f"(pid={actual_pid}){pruned_note}",
+                f"reconciled after supervisor exit: running target {label}"
+                f"{pid_note}{pruned_note}",
                 now=now,
             )
             fresh.finish(
@@ -464,7 +466,13 @@ def reconcile_dead_receipt(
             rolled_back = bool(fresh.data.get("rolled_back") or (restarted and on_previous))
             if rolled_back:
                 reason = "rolled back to previous version"
-            elif restarted and on_target and healthy and actual_pid is not None and actual_pid == baseline_pid:
+            elif (
+                restarted
+                and on_target
+                and healthy
+                and actual_pid is not None
+                and (actual_pid == baseline_pid or actual_pid == updater_pid)
+            ):
                 reason = f"old process still answering health (pid={actual_pid})"
             elif restarted and on_target and healthy:
                 reason = "new serving process could not be confirmed"

@@ -292,6 +292,24 @@ def test_standalone_spawns_verification_supervisor(tmp_path):
     assert receipt.data["supervisor_pid"] == 4242
 
 
+def test_standalone_records_baseline_pid_fallback_when_health_probe_returns_none(tmp_path):
+    import os
+    from leo.update.receipt import ReceiptStore
+
+    class _Process:
+        pid = 4242
+
+    _, report = _apply(
+        tmp_path, archive=_archive("0.1.4"), units=["leo.service"],
+        popen=lambda *a, **kw: _Process(), restart_delay=3,
+        health_probe=lambda: None,
+    )
+    assert report.ok and report.updated, report.message
+    receipt = ReceiptStore(tmp_path / "home").latest()
+    assert receipt is not None
+    assert receipt.data["baseline_pid"] == receipt.data["pid"] == os.getpid()
+
+
 def test_supervisor_standalone_rollback_restores_backup(tmp_path):
     import subprocess
     import sys

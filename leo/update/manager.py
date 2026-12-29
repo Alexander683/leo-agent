@@ -38,7 +38,7 @@ from .guard import (
     untracked_collisions,
 )
 from .lock import LockHeld, UpdateLock, lock_path
-from .receipt import Receipt, ReceiptStore, reconcile_dead_receipt, utcnow
+from .receipt import Receipt, ReceiptStore, _positive_int, reconcile_dead_receipt, utcnow
 from .rotation import _prune
 from .snapshot import KEEP_DEFAULT, inventory_snapshot_dir, snapshot_database, snapshot_dir
 from . import space, verify
@@ -874,9 +874,12 @@ class UpdateManager:
                 receipt.update(to_version=_match.group(1))
         except OSError:
             pass
-        baseline_pid = verify.health_pid((self.deps.health_probe or verify.probe_health)())
-        if baseline_pid is not None:
-            receipt.update(baseline_pid=baseline_pid)
+        baseline_pid = (
+            verify.health_pid((self.deps.health_probe or verify.probe_health)())
+            or _positive_int(receipt.data.get("pid"))
+            or os.getpid()
+        )
+        receipt.update(baseline_pid=baseline_pid)
         stage("verify")
         supervisor = verify.start_supervisor(
             home=home,

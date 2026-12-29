@@ -1362,19 +1362,119 @@ def test_dead_supervisor_old_process_still_answering_not_verified(root, home, tm
     assert persisted["snapshots_pruned"] == 0
     assert all(p.exists() for p in copies)
 
-    # Without baseline_pid on disk, reconciliation cannot prove the process changed either.
+    # With baseline_pid recorded, a health payload without a pid cannot prove a new process.
+    no_health_pid = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    no_health_pid.update(
+        restarted=True, supervisor_pid=99999999, baseline_pid=1234, snapshot_keep=2,
+    )
+    manager_no_pid = UpdateManager(_deps(
+        root, home, _git_map({("rev-parse", "HEAD"): (0, "b" * 40)}),
+        health_probe=lambda: {"ok": True},
+    ))
+    report2 = manager_no_pid.status()
+    assert report2.data["receipt"]["outcome"] == "failed"
+    assert report2.data["receipt"]["verified"] is False
+    assert all(p.exists() for p in copies)
+
+    # Without baseline_pid, a serving pid matching the updater pid still fails.
+    same_as_updater = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    same_as_updater.update(restarted=True, supervisor_pid=99999999, snapshot_keep=2)
+    manager_same = UpdateManager(_deps(
+        root, home, _git_map({("rev-parse", "HEAD"): (0, "b" * 40)}),
+        health_probe=lambda: {"ok": True, "pid": 99999998},
+    ))
+    report3 = manager_same.status()
+    assert report3.data["receipt"]["outcome"] == "failed"
+    assert report3.data["receipt"]["verified"] is False
+    assert all(p.exists() for p in copies)
+
+
+def test_dead_supervisor_missing_baseline_pid_verifies_when_on_target_and_healthy(root, home, tmp_path):
+    import json
+
+    source = _make_db(tmp_path / "source.db")
+    copies = [
+        snapshot_database(
+            source, home, f"{i:012x}", keep=None,
+            now=datetime(2026, 12, 25, 0, 0, i, tzinfo=timezone.utc),
+        ).path
+        for i in range(4)
+    ]
+
+    store = ReceiptStore(home)
     no_baseline = store.create(
         branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
     )
     no_baseline.update(restarted=True, supervisor_pid=99999999, snapshot_keep=2)
-    manager_new_pid = UpdateManager(_deps(
+
+    manager = UpdateManager(_deps(
         root, home, _git_map({("rev-parse", "HEAD"): (0, "b" * 40)}),
         health_probe=lambda: {"ok": True, "pid": 5678},
     ))
-    report2 = manager_new_pid.status()
-    assert report2.data["receipt"]["outcome"] == "failed"
-    assert report2.data["receipt"]["verified"] is False
-    assert all(p.exists() for p in copies)
+    report = manager.status()
+    assert report.data["receipt"]["outcome"] == "success"
+    assert report.data["receipt"]["verified"] is True
+
+    persisted = json.loads(no_baseline.path.read_text(encoding="utf-8"))
+    assert persisted["outcome"] == "success"
+    assert persisted["verified"] is True
+    assert persisted["snapshots_pruned"] == 2
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
+    # Missing baseline_pid + health payload without a pid must NOT verify or prune.
+    no_pid = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    no_pid.update(restarted=True, supervisor_pid=99999999, snapshot_keep=1)
+    manager_no_pid = UpdateManager(_deps(
+        root, home, _git_map({("rev-parse", "HEAD"): (0, "b" * 40)}),
+        health_probe=lambda: {"ok": True},
+    ))
+    report_no_pid = manager_no_pid.status()
+    assert report_no_pid.data["receipt"]["outcome"] == "failed"
+    assert report_no_pid.data["receipt"]["verified"] is False
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
+    # Missing baseline_pid still fails if health is down.
+    unhealthy = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    unhealthy.update(restarted=True, supervisor_pid=99999999, snapshot_keep=2)
+    manager_down = UpdateManager(_deps(
+        root, home, _git_map({("rev-parse", "HEAD"): (0, "b" * 40)}),
+        health_probe=lambda: None,
+    ))
+    report_down = manager_down.status()
+    assert report_down.data["receipt"]["outcome"] == "failed"
+    assert report_down.data["receipt"]["verified"] is False
+
+
+def test_apply_records_baseline_pid_fallback_when_health_probe_returns_none(root, home, tmp_path, monkeypatch):
+    monkeypatch.setenv("LEO_SERVICE_MANAGER", "systemd")
+    git = _git_map({
+        ("rev-list", "--count", "HEAD..origin/main"): (0, "1"),
+        ("log", "--oneline", "-n", "8", "HEAD..origin/main"): (0, "bbbbbbb fix"),
+        ("diff", "--name-only", "HEAD..origin/main"): (0, "leo/core/app.py"),
+    })
+    manager = UpdateManager(_deps(
+        root, home, git,
+        db_path=lambda: _make_db(tmp_path / "leo.db"),
+        restart_targets=lambda: (["leo-gateway.service"], "systemd"),
+        spawn_restart=lambda _u, _d: True,
+        which=lambda name: f"/usr/bin/{name}",
+        popen=lambda *a, **kw: _Process(424242),
+        health_probe=lambda: None,
+    ))
+    report = manager.apply(no_snapshot=True)
+    assert report.ok and report.updated
+
+    receipt = ReceiptStore(home).latest()
+    assert receipt is not None
+    assert receipt.data["baseline_pid"] == receipt.data["pid"] == os.getpid()
 
 
 def test_concurrent_reconciliation_preserves_first_prune_record(home, tmp_path):
@@ -1507,6 +1607,25 @@ def test_notices_deliver_reconciles_dead_supervisor_new_vs_old_pid(tmp_path, mon
     assert reloaded.data["verified"] is True
     assert reloaded.data["snapshots_pruned"] == 2
     assert [p for p in copies if p.exists()] == copies[-2:]
+    assert len(sent) == 1 and "passed the health check" in sent[0][1]
+
+    # Case 3: missing baseline_pid + on-target + healthy new process -> verified, no failure warning.
+    legacy_receipt = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    legacy_receipt.update(restarted=True, supervisor_pid=99999999, snapshot_keep=2)
+    kv[f"update.notice.{legacy_receipt.id}"] = json.dumps(
+        {"channel": "telegram", "target": "chat1", "thread": None,
+         "expires": _time.time() + 600}
+    )
+    sent.clear()
+    asyncio.run(notices.deliver(
+        {"telegram": _Adapter()},
+        health_probe=lambda: {"ok": True, "pid": 5678},
+    ))
+    reloaded_legacy = store.load(legacy_receipt.path)
+    assert reloaded_legacy.outcome == "success"
+    assert reloaded_legacy.data["verified"] is True
     assert len(sent) == 1 and "passed the health check" in sent[0][1]
 
 

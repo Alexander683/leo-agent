@@ -33,7 +33,7 @@ from . import verify
 from .lock import LockHeld, UpdateLock, lock_path
 from .manager import SCHEMA_FILES, snapshot_needed
 from .progress import stage
-from .receipt import ReceiptStore, utcnow
+from .receipt import ReceiptStore, _positive_int, utcnow
 from .rotation import _prune
 from .snapshot import KEEP_DEFAULT, snapshot_database, snapshot_dir
 
@@ -510,9 +510,12 @@ def _apply_locked(**kw: Any) -> StandaloneReport:
     units = list(kw.get("units") or [])
     supervisor = None
     if units and backup is not None:
-        baseline_pid = verify.health_pid((kw.get("health_probe") or verify.probe_health)())
-        if baseline_pid is not None:
-            receipt.update(baseline_pid=baseline_pid)
+        baseline_pid = (
+            verify.health_pid((kw.get("health_probe") or verify.probe_health)())
+            or _positive_int(receipt.data.get("pid"))
+            or os.getpid()
+        )
+        receipt.update(baseline_pid=baseline_pid)
         stage("verify")
         supervisor = verify.start_supervisor(
             home=home, receipt_id=receipt.id, receipt_path=receipt.path,
