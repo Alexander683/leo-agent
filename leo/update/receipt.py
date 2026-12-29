@@ -421,18 +421,12 @@ def reconcile_dead_receipt(
         baseline_pid = _positive_int(fresh.data.get("baseline_pid"))
         actual_pid = _positive_int(serving_pid)
         updater_pid = _positive_int(fresh.data.get("pid"))
-        if baseline_pid is not None:
-            new_process = bool(
-                healthy
-                and actual_pid is not None
-                and actual_pid != baseline_pid
-                and (updater_pid is None or actual_pid != updater_pid)
-            )
-        else:
-            new_process = bool(
-                healthy
-                and (actual_pid is None or updater_pid is None or actual_pid != updater_pid)
-            )
+        new_process = bool(
+            healthy
+            and actual_pid is not None
+            and (baseline_pid is None or actual_pid != baseline_pid)
+            and (updater_pid is None or actual_pid != updater_pid)
+        )
 
         if restarted and on_target and new_process:
             removed: list[str] = []

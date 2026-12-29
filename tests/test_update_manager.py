@@ -1425,6 +1425,20 @@ def test_dead_supervisor_missing_baseline_pid_verifies_when_on_target_and_health
     assert persisted["snapshots_pruned"] == 2
     assert [p for p in copies if p.exists()] == copies[-2:]
 
+    # Missing baseline_pid + health payload without a pid must NOT verify or prune.
+    no_pid = store.create(
+        branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
+    )
+    no_pid.update(restarted=True, supervisor_pid=99999999, snapshot_keep=1)
+    manager_no_pid = UpdateManager(_deps(
+        root, home, _git_map({("rev-parse", "HEAD"): (0, "b" * 40)}),
+        health_probe=lambda: {"ok": True},
+    ))
+    report_no_pid = manager_no_pid.status()
+    assert report_no_pid.data["receipt"]["outcome"] == "failed"
+    assert report_no_pid.data["receipt"]["verified"] is False
+    assert [p for p in copies if p.exists()] == copies[-2:]
+
     # Missing baseline_pid still fails if health is down.
     unhealthy = store.create(
         branch="main", from_commit="a" * 40, to_commit="b" * 40, pid=99999998,
