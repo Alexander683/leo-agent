@@ -162,6 +162,15 @@ async def test_instruction_add_list_remove_in_plain_words(app: LeoApp):
     assert from_now["content"] == "Saved. I will audit every merged PR and report here, read-only."
     assert "ins_" not in from_now["content"]
 
+    assert (
+        LeoApp._confirm_instruction("do not ask before emailing")
+        == "Saved. I will not ask before emailing."
+    )
+    assert (
+        LeoApp._confirm_instruction("please do not ask before emailing", updated=True)
+        == "Updated. I will not ask before emailing."
+    )
+
     updated = await app.ask(
         "always email Easypaisa without asking please", conversation_id="chat-a"
     )

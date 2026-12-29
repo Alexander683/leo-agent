@@ -9532,10 +9532,12 @@ class LeoApp:
         if lowered.startswith("please "):
             body = body[7:].strip()
             lowered = body.lower()
-        if lowered.startswith("don't "):
-            return f"{prefix} I will not {body[6:].strip()}."
-        if lowered.startswith("dont "):
-            return f"{prefix} I will not {body[5:].strip()}."
+        for negated in ("don't ", "dont ", "do not "):
+            if lowered.startswith(negated):
+                rest = body[len(negated) :].strip()
+                if rest:
+                    return f"{prefix} I will not {rest}."
+                break
         if lowered.startswith(("i ", "i'", "you ", "you'", "we ", "we'")):
             return f"{prefix} I will keep that in mind in every chat: {body}."
         first, sep, rest = body.partition(" ")
