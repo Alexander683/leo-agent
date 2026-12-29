@@ -978,6 +978,45 @@ async def test_rpc_model_catalog_and_select(
     assert missing["error"]["detail"]["status"] == 404
 
 
+async def test_rpc_model_catalog_reports_configured_without_leaking_secrets(
+    client: httpx.AsyncClient,
+    offline_app: LeoApp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from leo.config import ModelProviderConfig
+
+    secret_value = "sk-super-secret-value-9999"
+    monkeypatch.setenv("LEO_TEST_CONFIGURED_KEY", secret_value)
+    monkeypatch.delenv("LEO_TEST_MISSING_KEY", raising=False)
+    monkeypatch.setenv("LEO_TEST_EMPTY_KEY", "")
+
+    providers = offline_app.settings.models.providers
+    providers["keyed_ok"] = ModelProviderConfig(
+        kind="openai", model="gpt-ok", api_key_env="LEO_TEST_CONFIGURED_KEY",
+    )
+    providers["keyed_missing"] = ModelProviderConfig(
+        kind="openai", model="gpt-miss", api_key_env="LEO_TEST_MISSING_KEY",
+    )
+    providers["keyed_empty"] = ModelProviderConfig(
+        kind="openai", model="gpt-empty", api_key_env="LEO_TEST_EMPTY_KEY",
+    )
+    providers["local_keyless"] = ModelProviderConfig(
+        kind="openai", model="local-llama", api_key_env=None,
+    )
+
+    resp = await rpc(client, "models.catalog")
+    assert resp["ok"], resp
+    payload = resp["result"]["providers"]
+    assert payload["keyed_ok"]["configured"] is True
+    assert payload["keyed_missing"]["configured"] is False
+    assert payload["keyed_empty"]["configured"] is False
+    assert payload["local_keyless"]["configured"] is True
+    # Only the boolean is exposed — never the key value or env var contents.
+    serialized = json.dumps(resp["result"])
+    assert secret_value not in serialized
+    assert "api_key" not in payload["keyed_ok"]
+
+
 async def test_rpc_tasks_plan_for_a_conversation(
     client: httpx.AsyncClient, offline_app: LeoApp
 ) -> None:

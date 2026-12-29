@@ -7,6 +7,8 @@ import {
   effortOptions,
   endpointRows,
   enterProvider,
+  isProviderConfigured,
+  isRowConfigured,
   providerRows,
 } from "../dist/modelPicker.mjs";
 
@@ -96,4 +98,47 @@ test("back walks the stages and closes at provider", () => {
   assert.equal(effort.group, "opencode");
   const lone = backFrom({ stage: "effort", index: 1, provider: "openai" }, catalog);
   assert.equal(lone.stage, "provider");
+});
+
+test("configured flag marks unconfigured providers, endpoints, and all-unconfigured groups", () => {
+  const mixed = {
+    ...catalog,
+    rows: [
+      { key: "opencode", label: "OpenCode", description: "", members: ["opencode-go", "opencode-zen"] },
+      { key: "openai", label: "OpenAI", description: "", members: ["openai"] },
+      { key: "anthropic", label: "Anthropic", description: "", members: ["anthropic"] },
+    ],
+    providers: {
+      "opencode-go": { ...catalog.providers["opencode-go"], configured: false },
+      "opencode-zen": { ...catalog.providers["opencode-zen"], configured: true },
+      openai: { ...catalog.providers.openai, configured: false },
+      anthropic: { name: "anthropic", label: "Anthropic", model: "claude", kind: "anthropic", enabled: true, configured: true, reasoning_efforts: [] },
+    },
+  };
+
+  assert.equal(isProviderConfigured(mixed, "openai"), false);
+  assert.equal(isProviderConfigured(mixed, "anthropic"), true);
+  assert.equal(isProviderConfigured(catalog, "openai"), true);
+
+  const providers = providerRows(mixed);
+  // Group with one configured and one unconfigured endpoint stays selectable.
+  assert.equal(providers[0].configured, true);
+  assert.equal(isRowConfigured(mixed, providers[0]), true);
+  assert.equal(providers[1].configured, false);
+  assert.equal(isRowConfigured(mixed, providers[1]), false);
+  assert.equal(providers[2].configured, true);
+
+  const endpoints = endpointRows(mixed, "opencode");
+  assert.equal(endpoints[0].configured, false);
+  assert.equal(endpoints[1].configured, true);
+
+  const allUnconfiguredGroup = {
+    ...mixed,
+    providers: {
+      ...mixed.providers,
+      "opencode-zen": { ...mixed.providers["opencode-zen"], configured: false },
+    },
+  };
+  assert.equal(providerRows(allUnconfiguredGroup)[0].configured, false);
+  assert.equal(isRowConfigured(allUnconfiguredGroup, providerRows(allUnconfiguredGroup)[0]), false);
 });

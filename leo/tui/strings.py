@@ -422,6 +422,8 @@ STRINGS: dict[str, str] = {
     "ink.model.selected": "model: {provider} · {model}",
     "ink.model.selected_effort": "model: {provider} · {model} · effort {effort} ({source})",
     "ink.model.warning": "model: {provider} · {model} · {warning}",
+    "ink.model.unconfigured": "no API key",
+    "ink.model.setup_hint": "{provider} has no API key set — run `leo onboard` to configure it",
     "ink.model.effort.default": "default (inherit)",
     "ink.skills.title": "skills",
     "ink.skills.hint": "type to filter · ↑/↓ move · enter inserts · esc close",

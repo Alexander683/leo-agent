@@ -10,6 +10,7 @@ export interface ModelRow {
   label: string;
   description: string;
   members: string[];
+  configured?: boolean;
 }
 
 export interface ModelProvider {
@@ -18,6 +19,7 @@ export interface ModelProvider {
   model: string;
   kind: string;
   enabled: boolean;
+  configured?: boolean;
   reasoning_efforts: string[];
   reasoning_effort?: string | null;
   effective_effort?: string | null;
@@ -41,9 +43,29 @@ export interface ModelPickerState {
   provider?: string;
 }
 
+/** True unless the server explicitly reported this provider as missing its API key. */
+export function isProviderConfigured(
+  catalog: ModelCatalog,
+  name: string,
+): boolean {
+  return catalog.providers?.[name]?.configured !== false;
+}
+
+/** True when a provider row has at least one configured member (or no members to check). */
+export function isRowConfigured(
+  catalog: ModelCatalog,
+  row: ModelRow,
+): boolean {
+  const members = row.members?.length ? row.members : [row.key];
+  return members.some((name) => isProviderConfigured(catalog, name));
+}
+
 /** Provider rows; a vendor with siblings is one drill-in row. */
 export function providerRows(catalog: ModelCatalog): ModelRow[] {
-  return catalog.rows || [];
+  return (catalog.rows || []).map((row) => ({
+    ...row,
+    configured: isRowConfigured(catalog, row),
+  }));
 }
 
 /** The endpoints of one grouped vendor row. */
@@ -51,12 +73,13 @@ export function endpointRows(
   catalog: ModelCatalog,
   groupKey: string,
 ): ModelRow[] {
-  const row = providerRows(catalog).find((item) => item.key === groupKey);
+  const row = (catalog.rows || []).find((item) => item.key === groupKey);
   return (row?.members || []).map((name) => ({
     key: name,
     label: catalog.providers?.[name]?.label || name,
     description: catalog.providers?.[name]?.model || "",
     members: [name],
+    configured: isProviderConfigured(catalog, name),
   }));
 }
 

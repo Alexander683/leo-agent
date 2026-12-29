@@ -66,6 +66,8 @@ import {
   endpointRows,
   enterProvider,
   effortOptions,
+  isProviderConfigured,
+  isRowConfigured,
   providerRows,
   type ModelCatalog,
   type ModelPickerState,
@@ -1237,8 +1239,8 @@ export function App({
     [pending, resolveApproval, tr],
   );
 
-  const modelPickerRows = useMemo(() => {
-    if (!modelPicker || !modelCatalog) return [] as ModelRow[];
+  const modelPickerRows = useMemo((): ModelRow[] => {
+    if (!modelPicker || !modelCatalog) return [];
     if (modelPicker.stage === "provider") return providerRows(modelCatalog);
     if (modelPicker.stage === "endpoint") {
       return endpointRows(modelCatalog, modelPicker.group || "");
@@ -1515,10 +1517,18 @@ export function App({
         const row = modelPickerRows[modelPicker.index];
         if (!row || !modelCatalog) return;
         if (modelPicker.stage === "provider") {
+          if (!isRowConfigured(modelCatalog, row as ModelRow)) {
+            setStatus(tr("ink.model.setup_hint", { provider: row.label }));
+            return;
+          }
           setModelPicker(enterProvider(modelCatalog, row as ModelRow));
           return;
         }
         if (modelPicker.stage === "endpoint") {
+          if (!isProviderConfigured(modelCatalog, row.key)) {
+            setStatus(tr("ink.model.setup_hint", { provider: row.label }));
+            return;
+          }
           setModelPicker({
             stage: "effort",
             index: defaultEffortIndex(modelCatalog, row.key),
@@ -2129,6 +2139,12 @@ export function App({
                 color={selected ? palette.primary : undefined}
               >
                 {item.label}
+                {item.configured === false ? (
+                  <Text color={palette.muted}>
+                    {" "}
+                    [{tr("ink.model.unconfigured")}]
+                  </Text>
+                ) : null}
                 {item.description ? (
                   <Text color={palette.muted}>
                     {" "}
