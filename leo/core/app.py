@@ -9521,6 +9521,34 @@ class LeoApp:
         )
         return record, False
 
+    @staticmethod
+    def _confirm_instruction(content: str, *, updated: bool = False) -> str:
+        """Confirm a saved standing instruction in LEO's voice without internal ids."""
+        prefix = "Updated." if updated else "Saved."
+        body = " ".join(str(content or "").strip().split()).rstrip(".!?")
+        if not body:
+            return f"{prefix} I will follow that in every chat."
+        lowered = body.lower()
+        if lowered.startswith("please "):
+            body = body[7:].strip()
+            lowered = body.lower()
+        for negated in ("don't ", "dont ", "do not "):
+            if lowered.startswith(negated):
+                rest = body[len(negated) :].strip()
+                if rest:
+                    return f"{prefix} I will not {rest}."
+                break
+        if lowered.startswith(("i ", "i'", "you ", "you'", "we ", "we'")):
+            return f"{prefix} I will keep that in mind in every chat: {body}."
+        first, sep, rest = body.partition(" ")
+        if first.isupper() and len(first) > 1:
+            normalized = body
+        elif first:
+            normalized = f"{first.lower()}{sep}{rest}" if first != "I" else body
+        else:
+            normalized = body
+        return f"{prefix} I will {normalized}."
+
     async def _memory_turn_action(
         self, text: str, conversation_id: str | None
     ) -> str | None:
@@ -9557,14 +9585,11 @@ class LeoApp:
             existing = await store.find_similar(intent.content) if store is not None else None
             if existing is not None:
                 await store.replace(existing.id, intent.content)
-                return "Updated the standing instruction; it applies in every chat."
-            added = await store.add(
+                return self._confirm_instruction(intent.content, updated=True)
+            await store.add(
                 intent.content, conversation_id=conversation_id, source="user"
             )
-            return (
-                "Standing instruction saved. It applies in every chat without "
-                f"asking again (id {added.id})."
-            )
+            return self._confirm_instruction(intent.content)
         if intent.kind == "recall":
             records = await self.search.search(
                 intent.content, limit=5, conversation_id=conversation_id
@@ -9588,17 +9613,14 @@ class LeoApp:
                     '("remember that ...") and I will store it.'
                 )
             try:
-                record, corrected = await self._remember_explicit(
+                _, corrected = await self._remember_explicit(
                     intent.content, conversation_id, replace=intent.replace
                 )
             except ValueError as exc:
                 return f"I didn't store that: {exc}."
             if corrected:
                 return "Corrected the existing memory instead of adding a duplicate."
-            return (
-                f"Saved that to memory (id {record.id}); it is available in all of "
-                "your chats."
-            )
+            return "Saved that to memory; it is available in all of your chats."
         return None
 
     async def health(self) -> dict[str, Any]:
