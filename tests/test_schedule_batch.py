@@ -611,3 +611,39 @@ async def test_a_late_expiry_never_overwrites_a_human_answer(env, monkeypatch):
         for row in await db.fetchall("SELECT status FROM schedule_proposals")
     }
     assert statuses == {"committed", "denied"}
+
+
+@pytest.mark.parametrize("t1_first", [True, False])
+async def test_mixed_round_commits_owner_requested_t1_directly_and_cards_only_non_t1(
+    env, t1_first: bool
+):
+    asked = _chat("tui").model_copy(
+        update={"user_request": "Remind me every day at 8am to water the plants."}
+    )
+    t1_job = {
+        "name": "water",
+        "schedule": "every day at 8am",
+        "prompt": "Water the plants.",
+        "enabled_toolsets": [],
+    }
+    t2_job = {
+        "name": "suggested",
+        "schedule": "every day at 9am",
+        "prompt": "Review inbox.",
+        "enabled_toolsets": [],
+    }
+    calls = _round_calls(t1_job, t2_job) if t1_first else _round_calls(t2_job, t1_job)
+    results = await _run_round(env, calls, turn=asked)
+    by_name = {item["name"]: item for item in results}
+
+    assert by_name["water"]["status"] == "created"
+    assert by_name["water"]["card"] is None
+    assert "Undo: /schedule remove" in by_name["water"]["tell_user"]
+
+    assert by_name["suggested"]["status"] == "approval_required"
+    assert by_name["suggested"]["card"] is not None
+    assert "Review inbox" in by_name["suggested"]["card"]["body"]
+    assert "Water the plants" not in by_name["suggested"]["card"]["body"]
+    assert len(await db.fetchall("SELECT id FROM approvals")) == 1
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='water'") is not None
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='suggested'") is None

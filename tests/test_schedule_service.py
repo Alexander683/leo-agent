@@ -1787,12 +1787,7 @@ async def test_an_edit_judges_the_recorded_consent_not_todays_origin(env):
          "enabled_toolsets": []},
         actor="chat:web", turn=_asked_turn(surface="telegram"),
     )
-    assert saved["status"] == "approval_required" and saved["card"] is not None
-    resolved = await _resolve(
-        env, saved["approval_id"], choice="once",
-        digest=saved["card"]["proposal_digest"],
-    )
-    assert resolved.status == "approved"
+    assert saved["status"] == "created" and saved["card"] is None
     out = await env.service.update(
         name="tg-job",
         arguments={
@@ -1806,6 +1801,73 @@ async def test_an_edit_judges_the_recorded_consent_not_todays_origin(env):
     row = await db.fetchone("SELECT config FROM schedules WHERE name='tg-job'")
     execution = json.loads(row["config"]).get("execution") or {}
     assert not execution.get("monitor")
+
+
+@pytest.mark.parametrize("surface", ["telegram", "web", "tui"])
+async def test_owner_requested_t1_schedule_creates_directly_on_answerable_surfaces(
+    env, surface: str
+):
+    out = await env.service.create(
+        {
+            "name": f"water-{surface}",
+            "schedule": "every day at 8am",
+            "prompt": "Water the plants.",
+            "enabled_toolsets": [],
+        },
+        actor="chat:web",
+        turn=_asked_turn(
+            surface=surface,
+            request="Remind me every day at 8am to water the plants.",
+        ),
+    )
+    assert out["status"] == "created"
+    assert out["applied"] is True and out["scheduled"] is True
+    assert out["card"] is None
+    assert out["tell_user"] == (
+        f'Scheduled "water-{surface}" ({out["message"]}). '
+        f"Undo: /schedule remove {out['schedule_id']}"
+    )
+    assert await db.fetchall("SELECT id FROM approvals") == []
+    audit = await db.fetchone(
+        "SELECT reason, metadata FROM audit_log WHERE action='schedule.created'"
+    )
+    assert audit["reason"] == "owner requested in turn"
+    assert json.loads(audit["metadata"])["tier"] == "T1"
+
+
+async def test_proactive_t2_and_outward_t3_schedules_still_require_approval_card(env):
+    proactive = await env.service.create(
+        {
+            "name": "suggested",
+            "schedule": "every day at 8am",
+            "prompt": "Water the plants.",
+            "enabled_toolsets": [],
+        },
+        actor="chat:web",
+        turn=_chat("telegram"),
+    )
+    assert proactive["status"] == "approval_required"
+    assert proactive["card"] is not None
+    assert "tell_user" not in proactive
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='suggested'") is None
+
+    outward = await env.service.create(
+        {
+            "name": "write-job",
+            "schedule": "every day at 8am",
+            "prompt": "Water the plants.",
+            "enabled_toolsets": ["filesystem"],
+        },
+        actor="chat:web",
+        turn=_asked_turn(
+            surface="telegram",
+            request="Remind me every day at 8am to water the plants.",
+        ),
+    )
+    assert outward["status"] == "approval_required"
+    assert outward["card"] is not None
+    assert "tell_user" not in outward
+    assert await db.fetchone("SELECT id FROM schedules WHERE name='write-job'") is None
 
 
 async def test_a_url_monitor_cannot_become_a_script_monitor_without_a_card(env, tmp_path):
