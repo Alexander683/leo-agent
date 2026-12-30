@@ -111,6 +111,12 @@ const configs = [
     entryPoints: ["src/todo.ts"],
     outfile: "dist/todo.mjs",
   },
+  {
+    // Empty-state welcome block, tested without Ink.
+    ...base,
+    entryPoints: ["src/welcome.ts"],
+    outfile: "dist/welcome.mjs",
+  },
 ];
 
 if (watch) {

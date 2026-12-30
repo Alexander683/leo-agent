@@ -59,6 +59,7 @@ import {
   type AgentRollup,
 } from "./agents";
 import { todoLines, todoSummary, type TodoTask } from "./todo";
+import { buildWelcomeLines, shouldShowWelcome } from "./welcome";
 import { moveSelection, pickAt, windowAround, clampIndex } from "./picker";
 import {
   backFrom,
@@ -1353,6 +1354,15 @@ export function App({
   const effectiveOffset = pinnedToBottom ? view.maxOffset : view.offset;
   const visibleLines = sliceLines(flatLines, effectiveOffset, viewHeight);
   const bar = scrollbar(totalLines, viewHeight, effectiveOffset);
+  const showWelcome = shouldShowWelcome({
+    rowCount: rows.length,
+    busy,
+    conversationId,
+  });
+  const welcomeLines = useMemo(
+    () => (showWelcome ? buildWelcomeLines(tr, width, viewHeight) : []),
+    [showWelcome, tr, width, viewHeight],
+  );
 
   useInput((chunk, key) => {
     // Route SGR mouse-wheel ticks (and swallow clicks/drags) before overlays
@@ -1851,7 +1861,24 @@ export function App({
 
       <Box flexDirection="row" flexGrow={1} overflow="hidden">
         <Box flexDirection="column" flexGrow={1}>
-          {visibleLines.map((line) => {
+          {showWelcome
+            ? welcomeLines.map((line) => (
+                <Text
+                  key={line.id}
+                  color={
+                    line.kind === "intro"
+                      ? palette.primary
+                      : line.kind === "label" || line.kind === "hints"
+                        ? palette.muted
+                        : undefined
+                  }
+                  bold={line.kind === "intro"}
+                  wrap={line.truncate ? "truncate-end" : "wrap"}
+                >
+                  {line.text}
+                </Text>
+              ))
+            : visibleLines.map((line) => {
             if (line.type === "separator") {
               return (
                 <Text key={line.id} color={palette.muted}>
