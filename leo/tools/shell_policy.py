@@ -971,8 +971,11 @@ def _credential_reason(segment: str, args: list[str]) -> str | None:
         if sensitive_dir:
             return f"touches a credential directory ({sensitive_dir})"
         name = PurePath(candidate).name.lower()
-        if name in _SECRET_FILE_NAMES or name.startswith(".env.") or name.endswith(
-            _SENSITIVE_SUFFIXES
+        if (
+            name in _SECRET_FILE_NAMES
+            or name.startswith(".env.")
+            or (name.startswith(".env") and any(ch in name for ch in "*?["))
+            or name.endswith(_SENSITIVE_SUFFIXES)
         ):
             return f"touches a credential file ({name})"
     return None
@@ -1010,7 +1013,7 @@ def _outbound_reason(name: str, args: list[str]) -> str | None:
 # --only-matching, grep -i --ignore-case, ls -d --directory, cut -d --delimiter).
 _READ_ONLY_NO_FLAG_WRITES = frozenset(
     {
-        "base64", "cut", "date", "diff", "du", "file",
+        "cut", "date", "diff", "du", "file",
         "grep", "ls", "ps", "rg", "ss", "tr", "uniq", "zgrep",
     }
 )
@@ -1032,7 +1035,7 @@ def _is_write_command(name: str, args: list[str]) -> bool:
             arg in {"-i", "--in-place"} or arg.startswith("--in-place=")
             for arg in args
         )
-    if name in {"sort", "tree"}:
+    if name in {"sort", "tree", "base64"}:
         return any(
             arg in {"-o", "--output"}
             or arg.startswith("--output=")
@@ -2128,9 +2131,11 @@ def _strip_timeout_prefix(tokens: list[str]) -> list[str] | None:
 
 
 _SHELL_VAR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SHELL_VAR_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=.*$")
 _SIMPLE_VAR_REF = re.compile(
     r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
 )
+_NON_LITERAL_ITEM_CHARS = frozenset("$`{}*?[]")
 _MAX_LOOP_EXPANSIONS = 64
 _VAR_MUTATE_BUILTINS = frozenset({"export", "local", "declare", "typeset", "readonly", "unset"})
 
@@ -2143,6 +2148,20 @@ def _invalidate_loop_var(
             stack[idx] = (name, None)
 
 
+def _invalidate_all_loop_vars(
+    stack: list[tuple[str, tuple[str, ...] | None] | None],
+) -> None:
+    for idx, entry in enumerate(stack):
+        if entry is not None:
+            stack[idx] = (entry[0], None)
+
+
+def _is_literal_loop_item(item: str) -> bool:
+    return bool(item) and not item.startswith("-") and not any(
+        ch in _NON_LITERAL_ITEM_CHARS for ch in item
+    )
+
+
 def _update_loop_stack(
     tokens: list[str],
     stack: list[tuple[str, tuple[str, ...] | None] | None],
@@ -2150,6 +2169,15 @@ def _update_loop_stack(
     """Track active ``for VAR in <literal items>`` bindings across loop scopes."""
     if not tokens:
         return
+    # Strip shell dispatch prefixes (e.g. `builtin export f=...`, `command -p ...`).
+    idx = 0
+    while idx < len(tokens) and tokens[idx] in {"builtin", "command"}:
+        idx += 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 1
+    if idx >= len(tokens):
+        return
+    tokens = tokens[idx:]
     head = tokens[0]
     if head == "for":
         if (
@@ -2157,11 +2185,11 @@ def _update_loop_stack(
             and _SHELL_VAR_NAME.fullmatch(tokens[1])
             and tokens[2] == "in"
         ):
+            # In bash, rebinding a loop variable overwrites any enclosing loop's
+            # variable and does not restore it on `done`.
+            _invalidate_loop_var(stack, tokens[1])
             items = tuple(tokens[3:])
-            if all(
-                item and "$" not in item and "`" not in item and not item.startswith("-")
-                for item in items
-            ):
+            if all(_is_literal_loop_item(item) for item in items):
                 stack.append((tokens[1], items))
                 return
             stack.append((tokens[1], None))
@@ -2177,27 +2205,53 @@ def _update_loop_stack(
         return
     if not stack:
         return
-    if head == "read":
+    if head in {"eval", "source", "."}:
+        _invalidate_all_loop_vars(stack)
+        return
+    if head in {"read", "mapfile", "readarray"}:
         bound_any = False
         for token in tokens[1:]:
             if _SHELL_VAR_NAME.fullmatch(token):
                 _invalidate_loop_var(stack, token)
                 bound_any = True
         if not bound_any:
-            _invalidate_loop_var(stack, "REPLY")
+            _invalidate_loop_var(stack, "REPLY" if head == "read" else "MAPFILE")
+        return
+    if head == "getopts":
+        if len(tokens) >= 3 and _SHELL_VAR_NAME.fullmatch(tokens[2]):
+            _invalidate_loop_var(stack, tokens[2])
+        return
+    if head == "printf":
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--":
+                break
+            if tok == "-v" and i + 1 < len(tokens):
+                var_name = tokens[i + 1].split("[", 1)[0]
+                if _SHELL_VAR_NAME.fullmatch(var_name):
+                    _invalidate_loop_var(stack, var_name)
+                i += 2
+                continue
+            if tok.startswith("-v") and len(tok) > 2:
+                var_name = tok[2:].split("[", 1)[0]
+                if _SHELL_VAR_NAME.fullmatch(var_name):
+                    _invalidate_loop_var(stack, var_name)
+            i += 1
         return
     if head in _VAR_MUTATE_BUILTINS:
         for token in tokens[1:]:
             if token.startswith("-"):
                 continue
-            var_name = token.split("=", 1)[0]
+            var_name = token.split("=", 1)[0].rstrip("+").split("[", 1)[0]
             if _SHELL_VAR_NAME.fullmatch(var_name):
                 _invalidate_loop_var(stack, var_name)
         return
     for token in tokens:
         candidate = token.lstrip("(")
-        if _ENV_ASSIGN.match(candidate):
-            _invalidate_loop_var(stack, candidate.split("=", 1)[0])
+        match = _SHELL_VAR_ASSIGN.match(candidate)
+        if match:
+            _invalidate_loop_var(stack, match.group(1))
         else:
             break
 
@@ -2289,6 +2343,10 @@ def _loop_keyword_tier(
     """
     keyword = tokens[0]
     rest = tokens[1:]
+    if keyword == "for" and len(rest) >= 3 and rest[1] == "in":
+        credential = _credential_reason(" ".join(rest[2:]), rest[2:])
+        if credential:
+            return RiskLevel.MEDIUM, credential
     if keyword in _STRUCTURE_ONLY_KEYWORDS:
         return RiskLevel.LOW, f"shell keyword {keyword}"
     if keyword in _KEYWORDS_WITH_BODY:

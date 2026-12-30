@@ -1184,20 +1184,25 @@ def test_readonly_flags_and_literal_for_loop_do_not_ask() -> None:
         tier, reason = assess_command(command, settings)
         assert tier is RiskLevel.MEDIUM, (command, tier, reason)
 
-    # Credential files referenced through a loop variable still hit the
-    # credential boundary.
-    tier, reason = assess_command('for f in .env; do cat "$f"; done', settings)
-    assert tier is RiskLevel.MEDIUM, (tier, reason)
-    assert "credential" in reason.lower(), reason
+    # Credential files (including .env* globs) referenced in a loop still hit
+    # the credential boundary.
+    for command in (
+        'for f in .env; do cat "$f"; done',
+        'for f in .env*; do cat "$f"; done',
+    ):
+        tier, reason = assess_command(command, settings)
+        assert tier is RiskLevel.MEDIUM, (command, tier, reason)
+        assert "credential" in reason.lower(), (command, reason)
 
 
 def test_risky_computed_and_loop_paths_still_ask() -> None:
     """#545: outside paths, destructive verbs, network writes, and dynamic vars stay HIGH."""
     settings = _settings()
     for command in (
-        # Real write flags on sort/tree/find still check output paths.
+        # Real write flags on sort/tree/base64/find still check output paths.
         "sort -o /etc/hosts a.txt",
         "tree -o /etc/hosts",
+        "base64 -o /etc/hosts a.txt",
         "find . -fprint /etc/hosts",
         # Loop over outside-workspace or protected paths.
         'for f in /etc/hosts; do touch "$f"; done',
@@ -1211,13 +1216,24 @@ def test_risky_computed_and_loop_paths_still_ask() -> None:
         'for f in a.txt b.txt; do rm -rf "$f"; done',
         'for f in a.txt; do gh api --method POST repos/x/y/issues -f title="$f"; done',
         'for f in a.txt; do ssh deploy@example.invalid "cat $f"; done',
-        # Non-literal loop lists, out-of-scope vars, mutations, parameter
+        # Non-literal loop lists (variables, substitutions, braces, globs),
+        # out-of-scope vars, mutations, shadowed nested loops, parameter
         # expansion modifiers, flag-like items, and variable executables.
         'for f in $FILES; do touch "$f"; done',
         'for f in $(cat list.txt); do touch "$f"; done',
+        'for f in {/etc/hosts,a.txt}; do touch "$f"; done',
+        'for f in a{,/etc/hosts}; do touch "$f"; done',
+        'for f in .env*; do touch "$f"; done',
         'for f in a.txt; do echo "$f"; done; touch "$f"',
         'for f in a.txt; do f=/etc/hosts; touch "$f"; done',
+        'for f in a.txt; do f+=/../../etc/hosts; touch "$f"; done',
+        'for f in a.txt; do builtin export f=/etc/hosts; touch "$f"; done',
         'for f in a.txt; do read f; touch "$f"; done',
+        'for f in a.txt; do mapfile -t f < list.txt; touch "$f"; done',
+        'for f in a.txt; do readarray -t f < list.txt; touch "$f"; done',
+        'for f in a.txt; do getopts "a:" f; touch "$f"; done',
+        'for f in a.txt; do printf -v f /etc/hosts; touch "$f"; done',
+        'for f in a.txt b.txt; do for f in /etc/hosts; do echo "$f"; done; touch "$f"; done',
         'for f in a.txt; do touch "${f:-/etc/hosts}"; done',
         'for f in --force; do custom-dev-tool "$f"; done',
         'for c in rm ls; do "$c" a.txt; done',
