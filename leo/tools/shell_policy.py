@@ -2132,12 +2132,24 @@ def _strip_timeout_prefix(tokens: list[str]) -> list[str] | None:
 
 _SHELL_VAR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SHELL_VAR_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=.*$")
+_PARAM_ASSIGN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?:?=")
+_SHELL_FUNC_NAME = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_FUNC_DEF_HEAD = re.compile(r"^([A-Za-z0-9_.:-]+)\(\)")
 _SIMPLE_VAR_REF = re.compile(
     r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
 )
 _NON_LITERAL_ITEM_CHARS = frozenset("$`{}*?[]")
 _MAX_LOOP_EXPANSIONS = 64
 _VAR_MUTATE_BUILTINS = frozenset({"export", "local", "declare", "typeset", "readonly", "unset"})
+
+
+class _LoopState:
+    __slots__ = ("stack", "defined_funcs", "has_nameref")
+
+    def __init__(self) -> None:
+        self.stack: list[tuple[str, tuple[str, ...] | None] | None] = []
+        self.defined_funcs: set[str] = set()
+        self.has_nameref: bool = False
 
 
 def _invalidate_loop_var(
@@ -2162,64 +2174,170 @@ def _is_literal_loop_item(item: str) -> bool:
     )
 
 
-def _update_loop_stack(
-    tokens: list[str],
-    stack: list[tuple[str, tuple[str, ...] | None] | None],
-) -> None:
+def _extract_defined_func(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    if tokens[0] == "function" and len(tokens) >= 2:
+        name = tokens[1].split("(", 1)[0].split("{", 1)[0]
+        return name if _SHELL_FUNC_NAME.fullmatch(name) else None
+    match = _FUNC_DEF_HEAD.match(tokens[0])
+    if match:
+        return match.group(1)
+    if (
+        len(tokens) >= 2
+        and _SHELL_FUNC_NAME.fullmatch(tokens[0])
+        and tokens[1].startswith("()")
+    ):
+        return tokens[0]
+    return None
+
+
+def _update_loop_stack(tokens: list[str], state: _LoopState) -> None:
     """Track active ``for VAR in <literal items>`` bindings across loop scopes."""
     if not tokens:
         return
-    # Strip shell dispatch prefixes (e.g. `builtin export f=...`, `command -p ...`).
+    stack = state.stack
+    if stack:
+        for tok in tokens:
+            for match in _PARAM_ASSIGN.finditer(tok):
+                _invalidate_loop_var(stack, match.group(1))
+                if state.has_nameref:
+                    _invalidate_all_loop_vars(stack)
+    # Strip shell control-flow prefixes (`do`, `then`, `if`, `{`, `!`, `time`),
+    # pushing a loop frame for `while`/`until` before inspecting their condition.
+    while tokens:
+        first = tokens[0]
+        if first in {"while", "until"}:
+            stack.append(None)
+            tokens = tokens[1:]
+            continue
+        if first in _KEYWORDS_WITH_BODY or first == "!":
+            tokens = tokens[1:]
+            continue
+        if first == "case":
+            for i, tok in enumerate(tokens[1:], start=1):
+                if tok.endswith(")"):
+                    tokens = tokens[i + 1 :]
+                    break
+            else:
+                return
+            continue
+        if first.endswith(")") and not first.endswith("()"):
+            tokens = tokens[1:]
+            continue
+        break
+    if not tokens:
+        return
+    defined_func = _extract_defined_func(tokens)
+    if defined_func is not None:
+        state.defined_funcs.add(defined_func)
+        return
+    # Strip leading variable assignments (`IFS= read -r f`, `x=1 export f=...`)
+    # and shell dispatch prefixes (`builtin`, `command`) while recording any
+    # direct or nameref-mediated mutations they perform.
     idx = 0
-    while idx < len(tokens) and tokens[idx] in {"builtin", "command"}:
-        idx += 1
-        while idx < len(tokens) and tokens[idx].startswith("-"):
+    while idx < len(tokens):
+        tok = tokens[idx]
+        match = _SHELL_VAR_ASSIGN.match(tok.lstrip("("))
+        if match:
+            _invalidate_loop_var(stack, match.group(1))
+            if state.has_nameref:
+                _invalidate_all_loop_vars(stack)
             idx += 1
+            continue
+        if tok in {"builtin", "command"}:
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] == "--":
+                    idx += 1
+                    break
+                idx += 1
+            continue
+        break
     if idx >= len(tokens):
         return
     tokens = tokens[idx:]
     head = tokens[0]
     if head == "for":
-        if (
-            len(tokens) >= 4
-            and _SHELL_VAR_NAME.fullmatch(tokens[1])
-            and tokens[2] == "in"
-        ):
+        if len(tokens) >= 2 and _SHELL_VAR_NAME.fullmatch(tokens[1]):
             # In bash, rebinding a loop variable overwrites any enclosing loop's
             # variable and does not restore it on `done`.
             _invalidate_loop_var(stack, tokens[1])
-            items = tuple(tokens[3:])
-            if all(_is_literal_loop_item(item) for item in items):
-                stack.append((tokens[1], items))
-                return
+            if state.has_nameref:
+                _invalidate_all_loop_vars(stack)
+            if len(tokens) >= 4 and tokens[2] == "in":
+                items = tuple(tokens[3:])
+                if all(_is_literal_loop_item(item) for item in items):
+                    stack.append((tokens[1], items))
+                    return
             stack.append((tokens[1], None))
             return
+        _invalidate_all_loop_vars(stack)
         stack.append(None)
         return
-    if head in {"while", "until", "select"}:
+    if head == "select":
+        if len(tokens) >= 2 and _SHELL_VAR_NAME.fullmatch(tokens[1]):
+            _invalidate_loop_var(stack, tokens[1])
+            if state.has_nameref:
+                _invalidate_all_loop_vars(stack)
+            stack.append((tokens[1], None))
+            return
         stack.append(None)
         return
     if head == "done":
         if stack:
             stack.pop()
         return
+    if head in _VAR_MUTATE_BUILTINS:
+        flags_done = False
+        has_nameref_flag = False
+        for token in tokens[1:]:
+            if not flags_done and token == "--":
+                flags_done = True
+                continue
+            if not flags_done and token.startswith(("-", "+")) and len(token) > 1:
+                if (
+                    head in {"declare", "typeset", "local"}
+                    and token.startswith("-")
+                    and "n" in token[1:]
+                ):
+                    has_nameref_flag = True
+                continue
+            var_name = token.split("=", 1)[0].rstrip("+").split("[", 1)[0]
+            if _SHELL_VAR_NAME.fullmatch(var_name):
+                _invalidate_loop_var(stack, var_name)
+        if has_nameref_flag:
+            state.has_nameref = True
+            _invalidate_all_loop_vars(stack)
+        elif state.has_nameref:
+            _invalidate_all_loop_vars(stack)
+        return
     if not stack:
         return
-    if head in {"eval", "source", "."}:
+    if (
+        head in {"eval", "source", ".", "let"}
+        or head.startswith("((")
+        or head in state.defined_funcs
+    ):
         _invalidate_all_loop_vars(stack)
         return
     if head in {"read", "mapfile", "readarray"}:
         bound_any = False
         for token in tokens[1:]:
-            if _SHELL_VAR_NAME.fullmatch(token):
-                _invalidate_loop_var(stack, token)
+            var_name = token.split("<", 1)[0].split(">", 1)[0].split("[", 1)[0]
+            if _SHELL_VAR_NAME.fullmatch(var_name):
+                _invalidate_loop_var(stack, var_name)
                 bound_any = True
         if not bound_any:
             _invalidate_loop_var(stack, "REPLY" if head == "read" else "MAPFILE")
+        if state.has_nameref:
+            _invalidate_all_loop_vars(stack)
         return
     if head == "getopts":
         if len(tokens) >= 3 and _SHELL_VAR_NAME.fullmatch(tokens[2]):
             _invalidate_loop_var(stack, tokens[2])
+        if state.has_nameref:
+            _invalidate_all_loop_vars(stack)
         return
     if head == "printf":
         i = 1
@@ -2231,29 +2349,18 @@ def _update_loop_stack(
                 var_name = tokens[i + 1].split("[", 1)[0]
                 if _SHELL_VAR_NAME.fullmatch(var_name):
                     _invalidate_loop_var(stack, var_name)
+                if state.has_nameref:
+                    _invalidate_all_loop_vars(stack)
                 i += 2
                 continue
             if tok.startswith("-v") and len(tok) > 2:
                 var_name = tok[2:].split("[", 1)[0]
                 if _SHELL_VAR_NAME.fullmatch(var_name):
                     _invalidate_loop_var(stack, var_name)
+                if state.has_nameref:
+                    _invalidate_all_loop_vars(stack)
             i += 1
         return
-    if head in _VAR_MUTATE_BUILTINS:
-        for token in tokens[1:]:
-            if token.startswith("-"):
-                continue
-            var_name = token.split("=", 1)[0].rstrip("+").split("[", 1)[0]
-            if _SHELL_VAR_NAME.fullmatch(var_name):
-                _invalidate_loop_var(stack, var_name)
-        return
-    for token in tokens:
-        candidate = token.lstrip("(")
-        match = _SHELL_VAR_ASSIGN.match(candidate)
-        if match:
-            _invalidate_loop_var(stack, match.group(1))
-        else:
-            break
 
 
 def _active_loop_vars(
@@ -2343,7 +2450,7 @@ def _loop_keyword_tier(
     """
     keyword = tokens[0]
     rest = tokens[1:]
-    if keyword == "for" and len(rest) >= 3 and rest[1] == "in":
+    if keyword in {"for", "select"} and len(rest) >= 3 and rest[1] == "in":
         credential = _credential_reason(" ".join(rest[2:]), rest[2:])
         if credential:
             return RiskLevel.MEDIUM, credential
@@ -2568,7 +2675,7 @@ def _assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
     decision: tuple[RiskLevel, str] = (RiskLevel.LOW, "read-only command line")
     if sub_floor is RiskLevel.MEDIUM:
         decision = (RiskLevel.MEDIUM, sub_reason)
-    loop_stack: list[tuple[str, tuple[str, ...] | None] | None] = []
+    loop_state = _LoopState()
     for segment in segments:
         heredoc = _heredoc_parts(segment)
         segment_text = heredoc[0] if heredoc is not None else segment
@@ -2576,11 +2683,11 @@ def _assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
             words = shlex.split(segment_text)
         except ValueError:
             words = []
-            loop_stack.clear()
+            loop_state.stack.clear()
+        _update_loop_stack(words, loop_state)
         while words and words[0] in _KEYWORDS_WITH_BODY:
             words.pop(0)
-        _update_loop_stack(words, loop_stack)
-        loop_vars = _active_loop_vars(loop_stack)
+        loop_vars = _active_loop_vars(loop_state.stack)
         if words and PurePath(words[0]).name == "cd" and len(words) > 1:
             outside = _outside_path_reason(
                 _expand_loop_vars(words[1:2], loop_vars), settings
