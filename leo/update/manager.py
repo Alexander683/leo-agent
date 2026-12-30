@@ -42,6 +42,7 @@ from .receipt import (
     Receipt,
     ReceiptStore,
     _positive_int,
+    iso,
     needs_reconciliation,
     reconcile_dead_receipt,
     utcnow,
@@ -905,6 +906,11 @@ class UpdateManager:
             receipt.update(
                 supervisor_pid=supervisor.pid,
                 supervisor_start_time=supervisor.start_time,
+                verify_timeout=supervisor.timeout,
+                # Fresh wall clock, not the frozen apply-start ``now``:
+                # reconciliation anchors its deadline here so a slow
+                # apply phase cannot consume the verification window.
+                verify_started_at=iso(self._now()),
             )
             receipt.step(
                 "verify", "watching",
