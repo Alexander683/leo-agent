@@ -334,11 +334,234 @@ async def test_app_takes_over_after_crashed_holder_expires(env, monkeypatch):
         env.clock.advance(seconds=31)
         await asyncio.wait_for(ticking.wait(), timeout=2)
         assert (await app.scheduler.lease.status())["held_by_me"]
-        send.assert_awaited_once()
-        assert send.await_args.args[:2] == ("telegram", "operator")
+        # A crashed holder's lease expires within the TTL; the wait is short
+        # and self-heals, so no alarm goes out (issue #529).
+        send.assert_not_awaited()
     finally:
         await app.shutdown()
     assert await holder.read() is None
+
+
+async def test_standby_notice_waits_until_past_the_grace_window(env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from leo.core.app import LeoApp
+
+    holder = _lease(env.clock, "live-holder", ttl=300.0)
+    await holder.acquire()
+    app = LeoApp(env.settings)
+    await app.initialize()
+    app.scheduler.lease = _lease(env.clock, "replacement")
+    monkeypatch.setattr(SchedulerLease, "heartbeat_interval", property(lambda _: 0.01))
+    monkeypatch.setattr("leo.core.app.owner_process_alive", lambda owner: True)
+    ticking = asyncio.Event()
+
+    async def tick():
+        ticking.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(app.scheduler, "tick", tick)
+    notify = env.settings.security.notify
+    notify.enabled, notify.channel, notify.target = True, "telegram", "operator"
+    monkeypatch.delenv("LEO_NO_NOTIFY", raising=False)
+
+    async def send(*args, **kwargs):
+        return {"success": True, "delivered": True}
+
+    send = AsyncMock(side_effect=send)
+    monkeypatch.setattr(app.gateway, "send", send)
+
+    async def settle(rounds: int = 20) -> None:
+        for _ in range(rounds):
+            await asyncio.sleep(0.01)
+
+    try:
+        await app.start_background(inbound=False)
+        # Let the standby coroutine start so its grace window begins at t0.
+        await asyncio.sleep(0.05)
+        # 30 seconds in: still inside the grace window, nothing sent.
+        env.clock.advance(seconds=31)
+        await settle()
+        assert send.await_count == 0
+
+        # Past 60 seconds with a live holder: exactly one notice.
+        env.clock.advance(seconds=31)
+        await settle()
+        assert send.await_count == 1
+        assert send.await_args.args[:2] == ("telegram", "operator")
+        assert "without scheduling" not in send.await_args.args[2]
+
+        # Still waiting later: do not repeat the notice.
+        env.clock.advance(seconds=30)
+        await settle()
+        assert send.await_count == 1
+
+        # The holder's lease finally expires and we take over.
+        env.clock.advance(seconds=300)
+        await asyncio.wait_for(ticking.wait(), timeout=2)
+        assert (await app.scheduler.lease.status())["held_by_me"]
+    finally:
+        await app.shutdown()
+
+
+async def test_standby_notice_suppressed_for_dead_holder_past_grace(env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from leo.core.app import LeoApp
+
+    holder = _lease(env.clock, "dead-holder", ttl=300.0)
+    await holder.acquire()
+    app = LeoApp(env.settings)
+    await app.initialize()
+    app.scheduler.lease = _lease(env.clock, "replacement")
+    monkeypatch.setattr(SchedulerLease, "heartbeat_interval", property(lambda _: 0.01))
+    monkeypatch.setattr("leo.core.app.owner_process_alive", lambda owner: False)
+    ticking = asyncio.Event()
+
+    async def tick():
+        ticking.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(app.scheduler, "tick", tick)
+    notify = env.settings.security.notify
+    notify.enabled, notify.channel, notify.target = True, "telegram", "operator"
+    monkeypatch.delenv("LEO_NO_NOTIFY", raising=False)
+    send = AsyncMock(return_value={"success": True, "delivered": True})
+    monkeypatch.setattr(app.gateway, "send", send)
+
+    async def settle(rounds: int = 20) -> None:
+        for _ in range(rounds):
+            await asyncio.sleep(0.01)
+
+    try:
+        await app.start_background(inbound=False)
+        env.clock.advance(seconds=61)
+        await settle()
+        # The holder is gone: the lease will self-heal when its TTL runs out.
+        assert send.await_count == 0
+        env.clock.advance(seconds=300)
+        await asyncio.wait_for(ticking.wait(), timeout=2)
+        assert (await app.scheduler.lease.status())["held_by_me"]
+    finally:
+        await app.shutdown()
+
+
+def test_owner_process_alive_judges_only_same_host_same_boot(monkeypatch):
+    import os
+    import socket
+
+    from leo.schedules import lease as lease_mod
+
+    host = socket.gethostname()
+    boot = lease_mod._boot_id()
+    assert lease_mod.owner_process_alive(f"{host}:{os.getpid()}:{boot}:abcd") is True
+    # A different host or boot cannot be judged from here.
+    assert lease_mod.owner_process_alive(f"other-host:{os.getpid()}:{boot}:abcd") is None
+    assert lease_mod.owner_process_alive(f"{host}:{os.getpid()}:otherboot:abcd") is None
+    # Malformed ids are not judged.
+    assert lease_mod.owner_process_alive("crashed") is None
+    assert lease_mod.owner_process_alive(f"{host}:notapid:{boot}:abcd") is None
+    # A pid that is definitely gone reads as dead.
+    monkeypatch.setattr(lease_mod.os, "kill", _raise_process_lookup_error)
+    assert lease_mod.owner_process_alive(f"{host}:999999:{boot}:abcd") is False
+
+
+def test_owner_process_alive_windows_never_calls_os_kill(monkeypatch):
+    """On Windows os.kill(pid, 0) terminates the holder; probe safely instead."""
+    import socket
+
+    from leo.schedules import lease as lease_mod
+
+    host = socket.gethostname()
+    boot = lease_mod._boot_id()
+    owner = f"{host}:999999:{boot}:abcd"
+
+    def _forbidden_kill(pid, sig):  # pragma: no cover - must never run
+        raise AssertionError("os.kill must not be called on Windows")
+
+    monkeypatch.setattr(lease_mod.sys, "platform", "win32")
+    monkeypatch.setattr(lease_mod.os, "kill", _forbidden_kill)
+    for verdict in (True, False, None):
+        monkeypatch.setattr(
+            lease_mod, "_windows_pid_alive", lambda pid, v=verdict: v
+        )
+        assert lease_mod.owner_process_alive(owner) is verdict
+
+
+def test_windows_pid_alive_probe_semantics(monkeypatch):
+    """The Windows probe judges via OpenProcess/GetExitCodeProcess only."""
+    import ctypes as real_ctypes
+    import sys
+    from types import SimpleNamespace
+
+    from leo.schedules import lease as lease_mod
+
+    class _FakeFunction:
+        def __init__(self, func):
+            self._func = func
+            self.restype = None
+            self.argtypes = None
+
+        def __call__(self, *args):
+            return self._func(*args)
+
+    def run_probe(*, handle, last_error=0, exit_code=259, exit_ok=True):
+        closed = []
+
+        def open_process(access, inherit, pid):
+            assert access == 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
+            assert inherit is False
+            assert pid == 4242
+            return handle
+
+        def get_exit_code(handle_arg, code_ptr):
+            assert handle_arg == handle
+            if exit_ok:
+                pointer = real_ctypes.cast(
+                    code_ptr, real_ctypes.POINTER(real_ctypes.c_ulong)
+                )
+                pointer.contents.value = exit_code
+            return exit_ok
+
+        kernel32 = SimpleNamespace(
+            OpenProcess=_FakeFunction(open_process),
+            GetExitCodeProcess=_FakeFunction(get_exit_code),
+            CloseHandle=_FakeFunction(closed.append),
+        )
+        fake_ctypes = SimpleNamespace(
+            WinDLL=lambda name, use_last_error=False: kernel32,
+            c_void_p=real_ctypes.c_void_p,
+            c_ulong=real_ctypes.c_ulong,
+            c_int=real_ctypes.c_int,
+            byref=real_ctypes.byref,
+            get_last_error=lambda: last_error,
+        )
+        monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
+        result = lease_mod._windows_pid_alive(4242)
+        return result, closed
+
+    # STILL_ACTIVE reads as alive; any real exit code reads as gone.
+    assert run_probe(handle=123, exit_code=259) == (True, [123])
+    assert run_probe(handle=123, exit_code=0) == (False, [123])
+    # No handle: invalid pid is gone, access denied exists, else unjudged.
+    assert run_probe(handle=0, last_error=87) == (False, [])
+    assert run_probe(handle=0, last_error=5) == (True, [])
+    assert run_probe(handle=0, last_error=6) == (None, [])
+    # A failed exit-code read is inconclusive, and the handle still closes.
+    assert run_probe(handle=123, exit_ok=False) == (None, [123])
+
+    # A broken probe is inconclusive, never an exception.
+    def broken_windll(name, use_last_error=False):
+        raise OSError("no kernel32")
+
+    monkeypatch.setitem(
+        sys.modules, "ctypes", SimpleNamespace(WinDLL=broken_windll)
+    )
+    assert lease_mod._windows_pid_alive(4242) is None
+
+
+def _raise_process_lookup_error(pid, sig):  # pragma: no cover - helper
+    raise ProcessLookupError
 
 
 @pytest.mark.parametrize("strict", [False, True])
