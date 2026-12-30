@@ -11,13 +11,17 @@ Three authority paths exist, in priority order:
 2. A live schedule-create grant: commit a *T1* create without a card. A grant
    never covers edits, removal, run, cancel, future tools, or a T2/T3 job -
    one grant cannot authorize a whole tier for its lifetime.
-3. Model-initiated create/edit/remove: reserve a durable proposal (and its
-   approval row) and either present a full card on an answerable surface or
-   leave it pending for a capable surface to present later. Where no card can
-   be shown (Hermes, Teknium PR #158289) a T1 create or a non-raising edit may
-   save at once, audited; a T2/T3 create and an edit that raises the job's
-   tier never do. Removal is additionally limited to the operator, the
-   schedule's owner, or a legacy row with no recorded owner.
+3. Model-initiated create/edit/remove: a *T1* create (the owner explicitly
+   asked for an in-chat, read-only schedule in this live turn) commits
+   directly, audited, with a short confirmation and one-step undo hint instead
+   of a second approval card. A T2/T3 create (proactive, model-pinned,
+   review-rejected, scripted, monitored, outward, or write-capable) and edits
+   or removals reserve a durable proposal (and its approval row) and present a
+   full card on an answerable surface or leave it pending for a capable surface
+   to present later. Where no card can be shown (Hermes, Teknium PR #158289), a
+   non-raising edit may also save at once, audited; a T2/T3 create and an edit
+   that raises the job's tier never do. Removal is additionally limited to the
+   operator, the schedule's owner, or a legacy row with no recorded owner.
 
 The service never opens a second database authority and never writes a parallel
 schedule store.
@@ -625,6 +629,34 @@ class ScheduleService:
                 )
                 outcome = self._outcome(stored, "created", result.spec.name, result)
                 model_saved_without_card = not is_operator
+            elif tier.tier == T1 and not self._unattended_turn(turn):
+                # A T1 job was explicitly requested by the owner in this live
+                # conversation and can only read and talk back here: their
+                # request already is the approval. Save directly (audited) and
+                # return a short confirmation with a one-step undo hint instead
+                # of a second approval card; reserve cards for T2/T3 jobs.
+                await self._commit_create(stored, actor=actor)
+                await self.store.update_proposal(
+                    stored.id, status="committed", schedule_id=stored.schedule_id
+                )
+                audit_reason = (
+                    "owner requested in turn"
+                    if self._can_answer(turn)
+                    else "no-card save"
+                )
+                await self._audit(
+                    actor,
+                    "schedule.created",
+                    stored.schedule_id,
+                    audit_reason,
+                    {
+                        "schedule_id": stored.schedule_id,
+                        "name": result.spec.name,
+                        **tier.as_metadata(),
+                    },
+                )
+                outcome = self._outcome(stored, "created", result.spec.name, result)
+                model_saved_without_card = True
             elif self._can_answer(turn):
                 # The proposal and its approval card commit here. Presentation
                 # follows outside this transaction: a split gateway reads the
@@ -636,26 +668,6 @@ class ScheduleService:
                 outcome = self._outcome(
                     stored, "approval_required", result.spec.name, result
                 )
-            elif tier.tier == T1:
-                # Hermes (Teknium PR #158289): where no card can be shown, a
-                # T1 job (the user asked for it in this turn and it can only
-                # read and talk back here) saves at once, audited. The tier is
-                # consulted here rather than assumed: a T2/T3 job never takes
-                # this path.
-                await self._commit_create(stored, actor=actor)
-                await self.store.update_proposal(
-                    stored.id, status="committed", schedule_id=stored.schedule_id
-                )
-                await self._audit(
-                    actor, "schedule.created", stored.schedule_id, "no-card save",
-                    {
-                        "schedule_id": stored.schedule_id,
-                        "name": result.spec.name,
-                        **tier.as_metadata(),
-                    },
-                )
-                outcome = self._outcome(stored, "created", result.spec.name, result)
-                model_saved_without_card = True
             else:
                 # No card can be shown and the job is not T1: it may act
                 # outward or nobody asked for it in this turn. Keep the durable
@@ -892,16 +904,27 @@ class ScheduleService:
                 # one bad sibling must not sink the rest of the round.
                 continue
             compiled.append((entry, result))
-        if primary is None or not any(entry is primary for entry, _ in compiled):
-            # The primary could not be reserved: run the ordinary path so its
-            # real error is raised and recorded exactly as before.
+        unattended = self._unattended_turn(turn)
+        tiered: list[tuple[Mapping[str, Any], CompileResult, JobTier]] = []
+        for entry, result in compiled:
+            tier = self._job_tier(result, turn)
+            if tier.tier == T1 and not unattended:
+                # Owner-requested T1 jobs commit directly in create() instead
+                # of waiting on a batched approval card.
+                if entry is primary:
+                    return None
+                continue
+            tiered.append((entry, result, tier))
+        if primary is None or not any(entry is primary for entry, _, _ in tiered):
+            # The primary could not be reserved (or commits directly as T1):
+            # run the ordinary path so its real outcome is returned cleanly.
             return None
 
         card = None
         outcome: ScheduleOutcome
         reserved: list[tuple[Mapping[str, Any], ScheduleProposal, CompileResult]] = []
         async with db.transaction():
-            for entry, result in compiled:
+            for entry, result, tier in tiered:
                 entry_key = str(entry.get("request_key") or entry.get("call_id"))
                 if any(item[1].request_key == entry_key for item in reserved):
                     continue
@@ -912,7 +935,7 @@ class ScheduleService:
                 proposal = build_create_proposal(
                     spec=self._with_consent(
                         with_commit_meta(result.spec, result, actor=actor),
-                        tier=self._job_tier(result, turn),
+                        tier=tier,
                         fingerprint=self._capability_fingerprint(result),
                     ),
                     principal=principal,

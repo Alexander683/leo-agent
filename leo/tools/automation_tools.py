@@ -484,10 +484,13 @@ def _tool_defs() -> list[tuple[ToolSpec, Any]]:
                     "open-ended schedule, waking-hours times, and the least "
                     "frequent cadence that helps unless the user gave one. "
                     "A job drafts, reminds and checks; it never sends, buys "
-                    "or submits on the user's behalf. A new job is shown to "
-                    "the human for approval before it is saved; where no "
-                    "card can be shown it saves at once, audited. A "
-                    "declined job is the human's answer: never retry it."
+                    "or submits on the user's behalf. A safe in-chat job the "
+                    "user explicitly asked for in this turn saves directly "
+                    "with a short confirmation (pass enabled_toolsets=[] or "
+                    "read-only toolsets when no write tools are needed); "
+                    "proactive or outward/write-capable jobs are shown to the "
+                    "human for approval first. A declined job is the human's "
+                    "answer: never retry it."
                 ),
                 category="automation",
                 risk=RiskLevel.LOW,
