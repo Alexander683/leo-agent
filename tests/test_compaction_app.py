@@ -844,6 +844,7 @@ async def test_concurrent_auto_compaction_commits_single_boundary_and_notice(
     await _conversation(app, conversation_id)
     await _history(app, conversation_id, 20)
     entered = asyncio.Event()
+    second_waiting = asyncio.Event()
     release = asyncio.Event()
     calls = 0
 
@@ -859,6 +860,21 @@ async def test_concurrent_auto_compaction_commits_single_boundary_and_notice(
     app.compaction.config = compaction.CompactionConfig(
         keep_recent_tokens=50, memory_flush=False, threshold=0.0001
     )
+    original_guard = app._compaction_guard
+    guard_entries = 0
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def tracked_guard(cid: str):
+        nonlocal guard_entries
+        guard_entries += 1
+        if guard_entries >= 2:
+            second_waiting.set()
+        async with original_guard(cid):
+            yield
+
+    monkeypatch.setattr(app, "_compaction_guard", tracked_guard)
     sent: list[str] = []
 
     async def fake_send(channel, target, text, **kwargs):
@@ -876,13 +892,18 @@ async def test_concurrent_auto_compaction_commits_single_boundary_and_notice(
     first_task = asyncio.create_task(run_turn())
     await entered.wait()
     second_task = asyncio.create_task(run_turn())
-    await asyncio.sleep(0)
+    await second_waiting.wait()
     release.set()
     first, second = await asyncio.gather(first_task, second_task)
 
     assert calls == 1
     assert first and first[0].name == compaction.SUMMARY_NAME
     assert second and second[0].name == compaction.SUMMARY_NAME
+    # A third turn arriving with a stale pre-compaction window after commit
+    # also reuses the committed boundary without compacting again.
+    stale_after = await run_turn()
+    assert calls == 1
+    assert stale_after and stale_after[0].name == compaction.SUMMARY_NAME
     rows = await db.fetchall(
         "SELECT id FROM compactions WHERE conversation_id=?", (conversation_id,)
     )

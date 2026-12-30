@@ -4850,13 +4850,20 @@ class LeoApp:
         )
         return await tool_payloads.restore_outputs(list(rows))
 
-    async def _stored_chars(self, conversation_id: str) -> int:
+    async def _stored_chars(
+        self,
+        conversation_id: str,
+        *,
+        boundary: compaction.CompactionRecord | None = None,
+        boundary_loaded: bool = False,
+    ) -> int:
         """Characters in the durable span behind the boundary, without reading it.
 
         A cheap pre-check so the per-turn path does not fetch the whole span just
         to learn it is far under the threshold.
         """
-        boundary = await compaction.latest(conversation_id)
+        if not boundary_loaded:
+            boundary = await compaction.latest(conversation_id)
         floor_id = boundary.upto_message_id if boundary is not None else 0
         row = await db.fetchone(
             "SELECT COALESCE(SUM(COALESCE(l.chars, LENGTH(content))), 0) AS chars FROM messages LEFT JOIN tool_payload_links l ON l.message_id=messages.id "
@@ -4864,6 +4871,16 @@ class LeoApp:
             (conversation_id, floor_id),
         )
         return int(row["chars"] or 0) if row is not None else 0
+
+    @staticmethod
+    def _window_has_boundary(
+        messages: list[ChatMessage], boundary: compaction.CompactionRecord
+    ) -> bool:
+        expected = compaction.CompactionEngine.summary_message(boundary).content
+        return any(
+            m.name == compaction.SUMMARY_NAME and m.content == expected
+            for m in messages
+        )
 
     @staticmethod
     def _stored_tokens(rows: list[Any]) -> int:
@@ -4995,19 +5012,33 @@ class LeoApp:
         trigger = compaction.CompactionEngine.trigger_tokens(
             budget, config, prune_at_tokens=prune_at
         )
+        prior_boundary = await compaction.latest(conversation_id)
+        if prior_boundary is not None and not self._window_has_boundary(
+            messages, prior_boundary
+        ):
+            return await self._rebuild_post_compaction_replay(
+                conversation_id,
+                messages,
+                prior_boundary,
+                pending_user=pending_user,
+                pending_user_id=pending_user_id,
+            )
         # Cheap gate first: one aggregate query instead of fetching the span.
-        stored_chars = await self._stored_chars(conversation_id)
+        stored_chars = await self._stored_chars(
+            conversation_id, boundary=prior_boundary, boundary_loaded=True
+        )
         stored_tokens = math.ceil(stored_chars / CHARS_PER_TOKEN)
         if stored_tokens < trigger:
             return messages
-        prior_boundary = await compaction.latest(conversation_id)
         async with self._compaction_guard(conversation_id):
             # Re-check inside the lock: if a concurrent turn just committed a
             # newer boundary while we waited, reuse it instead of compacting a
             # second time.
             current_boundary = await compaction.latest(conversation_id)
             if current_boundary is not None and (
-                prior_boundary is None or current_boundary.id != prior_boundary.id
+                prior_boundary is None
+                or current_boundary.id != prior_boundary.id
+                or not self._window_has_boundary(messages, current_boundary)
             ):
                 return await self._rebuild_post_compaction_replay(
                     conversation_id,
@@ -5016,7 +5047,9 @@ class LeoApp:
                     pending_user=pending_user,
                     pending_user_id=pending_user_id,
                 )
-            stored_chars = await self._stored_chars(conversation_id)
+            stored_chars = await self._stored_chars(
+                conversation_id, boundary=current_boundary, boundary_loaded=True
+            )
             stored_tokens = math.ceil(stored_chars / CHARS_PER_TOKEN)
             if stored_tokens < trigger:
                 return messages
