@@ -582,6 +582,11 @@ class PermissionManagerImpl:
                 metadata["risk_reason"] = risk_reason
             if risk_trustable is not None:
                 metadata["risk_trustable"] = risk_trustable
+            # Callers must pass an already-redacted string in ``full_command``
+            # before it is persisted to approval metadata and emitted.
+            full_command = str(context.get("full_command") or "")
+            if full_command:
+                metadata["command"] = full_command
             if command_preview:
                 metadata["command_preview"] = command_preview
             # The chat the work started in, from the trusted turn context.
@@ -622,6 +627,7 @@ class PermissionManagerImpl:
             allowed, requires_approval, reason = False, True, "approval required"
             self._schedule_expiry(approval_id, timeout)
             if self.events:
+                emitted_command = full_command or command_preview
                 await self.events.emit(
                     "approval.requested",
                     approval_id=approval_id,
@@ -636,7 +642,7 @@ class PermissionManagerImpl:
                     **({"arguments_digest": current_digest} if current_digest else {}),
                     **({"risk_reason": risk_reason} if risk_reason else {}),
                     **({"risk_trustable": risk_trustable is True}),
-                    **({"command": command_preview} if command_preview else {}),
+                    **({"command": emitted_command} if emitted_command else {}),
                     # Background requesters (the learning engine) have no
                     # origin chat; without the title/content preview the
                     # operator card reads as a generic high-risk action and

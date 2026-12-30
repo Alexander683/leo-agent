@@ -23,7 +23,7 @@ import re
 import shlex
 import subprocess
 from pathlib import Path, PurePath
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from ..config import Settings
 from ..contracts import RiskLevel, RiskReason
@@ -1188,6 +1188,135 @@ def _path_check_args(name: str, args: list[str]) -> list[str]:
     return out
 
 
+_HEADLESS_BROWSERS = frozenset({
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "chrome",
+    "msedge",
+    "brave-browser",
+})
+
+_HEADLESS_ALLOW_BOOL_FLAGS = frozenset({
+    "--headless",
+    "--headless=new",
+    "--headless=old",
+    "--disable-gpu",
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-software-rasterizer",
+    "--hide-scrollbars",
+    "--mute-audio",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-translate",
+    "--metrics-recording-only",
+    "--run-all-compositor-stages-before-draw",
+    "--print-to-pdf-no-header",
+    "--no-pdf-header-footer",
+    "--no-margins",
+    "--ignore-gpu-blocklist",
+})
+
+_HEADLESS_ALLOW_VALUE_RE = re.compile(
+    r"^--(?:"
+    r"window-size=\d+,\d+|"
+    r"virtual-time-budget=\d+|"
+    r"force-device-scale-factor=\d+(?:\.\d+)?|"
+    r"default-background-color=[0-9a-fA-F]{6,8}|"
+    r"font-render-hinting=(?:none|slight|medium|full|max)|"
+    r"timeout=\d+"
+    r")$"
+)
+
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+def _local_render_target_path(raw: str) -> str | None:
+    """Return local filesystem path for a file: URL or plain path, or None if remote/unsafe."""
+    lower = raw.lower()
+    if lower.startswith("file:"):
+        parsed = urlparse(raw)
+        if parsed.netloc.lower() not in {"", "localhost"}:
+            return None
+        decoded = unquote(parsed.path)
+        if (
+            not decoded.startswith("/")
+            or "%" in decoded
+            or "\x00" in decoded
+            or ".." in PurePath(decoded).parts
+        ):
+            return None
+        return decoded
+    if "://" in raw or _URL_SCHEME_RE.match(raw):
+        return None
+    if "\x00" in raw or "%" in raw or ".." in PurePath(raw).parts:
+        return None
+    return raw
+
+
+def _is_headless_local_render(name: str, args: list[str], settings: Settings) -> bool:
+    """True when a headless browser renders a local workspace file to screenshot/PDF.
+
+    Linux/container Chromium invocations routinely need ``--no-sandbox`` to
+    render a local HTML file to PNG/PDF. Uses a strict flag allowlist: only
+    known-benign headless render flags and workspace-bounded output/profile
+    paths are permitted; any unknown flag (such as launcher, subprocess, log,
+    or debugging switches) keeps the command at HIGH risk.
+    """
+    if name not in _HEADLESS_BROWSERS:
+        return False
+    has_headless = False
+    has_render_output = False
+    targets: list[str] = []
+    paths_to_check: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in {"--headless", "--headless=new", "--headless=old"}:
+            has_headless = True
+        elif arg in {"--screenshot", "--print-to-pdf"}:
+            has_render_output = True
+        elif arg.startswith("--screenshot="):
+            has_render_output = True
+            out = arg.split("=", 1)[1]
+            if out:
+                paths_to_check.append(out)
+        elif arg.startswith("--print-to-pdf="):
+            has_render_output = True
+            out = arg.split("=", 1)[1]
+            if out:
+                paths_to_check.append(out)
+        elif arg.startswith("--user-data-dir="):
+            data_dir = arg.split("=", 1)[1]
+            if not data_dir or data_dir.startswith("-") or ".." in PurePath(data_dir).parts:
+                return False
+            paths_to_check.append(data_dir)
+        elif arg == "--window-size" and i + 1 < len(args) and re.fullmatch(r"\d+,\d+", args[i + 1]):
+            i += 1
+        elif arg in _HEADLESS_ALLOW_BOOL_FLAGS or _HEADLESS_ALLOW_VALUE_RE.fullmatch(arg):
+            pass
+        elif arg.startswith("-"):
+            return False
+        else:
+            targets.append(arg)
+        i += 1
+
+    if not (has_headless and has_render_output and targets):
+        return False
+    for target in targets:
+        local = _local_render_target_path(target)
+        if not local:
+            return False
+        paths_to_check.append(local)
+    return _outside_path_reason(paths_to_check, settings) is None
+
+
 def _boundary_reason(
     name: str, args: list[str], segment: str, settings: Settings
 ) -> tuple[RiskLevel, str | None]:
@@ -1200,8 +1329,11 @@ def _boundary_reason(
     """
     if name in _PRIVILEGE_TOOLS:
         return RiskLevel.HIGH, f"{name} escalates privileges"
+    privilege_flags = {"+s", "u+s", "g+s", "--privileged", "--cap-add", "--security-opt"}
+    if not _is_headless_local_render(name, args, settings):
+        privilege_flags.add("--no-sandbox")
     if any(
-        arg in {"--no-sandbox", "+s", "u+s", "g+s", "--privileged", "--cap-add", "--security-opt"}
+        arg in privilege_flags
         or arg.startswith("--userns=")
         for arg in args
     ):
@@ -1725,6 +1857,60 @@ def _python_heredoc_is_read_only(
     return _python_body_is_read_only(body, settings)
 
 
+def _summarize_heredoc_script(name: str, body: str) -> str:
+    """Summarize what an inline heredoc script does for an approval card reason."""
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    line_count = len(lines)
+    parts: list[str] = [f"{line_count} line{'s' if line_count != 1 else ''}"]
+    if name in {"python", "python3"}:
+        try:
+            tree = ast.parse(body)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            imports: list[str] = []
+            seen_imports: set[str] = set()
+            actions: list[str] = []
+            seen_actions: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top not in seen_imports:
+                            seen_imports.add(top)
+                            imports.append(top)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".", 1)[0]
+                    if top not in seen_imports:
+                        seen_imports.add(top)
+                        imports.append(top)
+                elif isinstance(node, ast.Call):
+                    func = node.func
+                    call_name = (
+                        func.attr
+                        if isinstance(func, ast.Attribute)
+                        else func.id if isinstance(func, ast.Name) else ""
+                    )
+                    if call_name in {
+                        "screenshot", "pdf", "write_text", "write_bytes", "save",
+                        "dump", "to_file", "unlink", "remove", "rmtree", "run",
+                        "Popen", "system", "post", "put", "delete", "urlopen",
+                    } and call_name not in seen_actions:
+                        seen_actions.add(call_name)
+                        actions.append(call_name)
+                    elif call_name == "open" and _open_is_write(node) and "file write" not in seen_actions:
+                        seen_actions.add("file write")
+                        actions.append("file write")
+            if imports:
+                shown = ", ".join(imports[:4])
+                if len(imports) > 4:
+                    shown += ", …"
+                parts.append(f"imports {shown}")
+            if actions:
+                parts.append("calls " + ", ".join(actions[:4]))
+    return f"{name} inline heredoc script ({'; '.join(parts)})"
+
+
 def _script_tier(
     name: str, args: list[str], settings: Settings
 ) -> tuple[RiskLevel, str]:
@@ -2018,6 +2204,8 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
     level, boundary = _boundary_reason(name, args, segment, settings)
     if boundary:
         return level, boundary
+    if _is_headless_local_render(name, args, settings):
+        return RiskLevel.MEDIUM, f"{name} renders a local file in headless mode"
     if name == "printenv" and not args:
         return RiskLevel.HIGH, "printenv lists the whole process environment (may expose credentials)"
     if name in _SAFE_COMMANDS:
@@ -2025,22 +2213,16 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
     if name in {"python", "python3", "node", "bash", "sh", "zsh", "perl", "ruby", "php"}:
         if _reinterpreted_safe(name, args):
             return RiskLevel.LOW, f"{name} read-only form"
-        if name in {"python", "python3"} and heredoc is not None:
-            # The program comes from stdin only when the first script token
-            # is the heredoc marker itself; a ``script.py <<'PY'`` feeds the
-            # heredoc to the file as data, so it stays on the script tier.
-            # And the stripped segment must be just the operator line: the
-            # splitter never separates commands joined by a bare newline, so
-            # a second command after the delimiter line would otherwise ride
-            # along on the heredoc's read-only verdict.
+        if heredoc is not None:
             script = next((arg for arg in args if not arg.startswith("-")), None)
             if (
                 script is not None
                 and script.startswith("<<")
                 and "\n" not in segment_text.strip()
-                and _python_heredoc_is_read_only(heredoc, settings)
             ):
-                return RiskLevel.LOW, f"{name} heredoc read-only query"
+                if name in {"python", "python3"} and _python_heredoc_is_read_only(heredoc, settings):
+                    return RiskLevel.LOW, f"{name} heredoc read-only query"
+                return RiskLevel.HIGH, _summarize_heredoc_script(name, heredoc[1])
         return _script_tier(name, args, settings)
     dev_tier = _dev_tool_tier(name, args, settings)
     if dev_tier is not None and not (
