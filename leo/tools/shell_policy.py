@@ -1006,6 +1006,16 @@ def _outbound_reason(name: str, args: list[str]) -> str | None:
     return None
 
 
+# Read-only commands whose -i/-o/-d flags never write files (e.g. grep -o
+# --only-matching, grep -i --ignore-case, ls -d --directory, cut -d --delimiter).
+_READ_ONLY_NO_FLAG_WRITES = frozenset(
+    {
+        "base64", "cut", "date", "diff", "du", "file",
+        "grep", "ls", "ps", "rg", "ss", "tr", "uniq", "zgrep",
+    }
+)
+
+
 def _is_write_command(name: str, args: list[str]) -> bool:
     if name in _MUTATING_COMMANDS:
         return True
@@ -1022,6 +1032,17 @@ def _is_write_command(name: str, args: list[str]) -> bool:
             arg in {"-i", "--in-place"} or arg.startswith("--in-place=")
             for arg in args
         )
+    if name in {"sort", "tree"}:
+        return any(
+            arg in {"-o", "--output"}
+            or arg.startswith("--output=")
+            or (arg.startswith("-o") and len(arg) > 2)
+            for arg in args
+        )
+    if name == "find":
+        return any(arg.startswith(("-fprint", "-fls")) for arg in args)
+    if name in _READ_ONLY_NO_FLAG_WRITES:
+        return False
     return any(arg in {"-i", "--in-place", "-o", "--output", "-d", "--data"} for arg in args)
 
 
@@ -1318,7 +1339,11 @@ def _is_headless_local_render(name: str, args: list[str], settings: Settings) ->
 
 
 def _boundary_reason(
-    name: str, args: list[str], segment: str, settings: Settings
+    name: str,
+    args: list[str],
+    segment: str,
+    settings: Settings,
+    loop_vars: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[RiskLevel, str | None]:
     """A hard boundary outranks every allowlist tier.
 
@@ -1345,7 +1370,8 @@ def _boundary_reason(
     )
     if destructive_flag:
         return RiskLevel.HIGH, f"{name} uses destructive option {destructive_flag}"
-    credential = _credential_reason(segment, args)
+    expanded_args = _expand_loop_vars(args, loop_vars)
+    credential = _credential_reason(segment, expanded_args)
     sub = next((arg for arg in args if not arg.startswith("-")), "")
     if (name == "docker" and sub == "login") or (
         name == "git" and sub.startswith("credential")
@@ -1356,7 +1382,7 @@ def _boundary_reason(
         return RiskLevel.HIGH, outbound
     write = _is_write_command(name, args)
     if write:
-        check_args = _path_check_args(name, args)
+        check_args = _expand_loop_vars(_path_check_args(name, args), loop_vars)
         outside = _outside_path_reason(check_args, settings)
         if outside:
             return RiskLevel.HIGH, outside
@@ -1377,7 +1403,7 @@ def _boundary_reason(
             or name == "gh"
         )
         if not known:
-            outside = _outside_path_reason([name, *args], settings)
+            outside = _outside_path_reason([name, *expanded_args], settings)
             if outside:
                 return RiskLevel.HIGH, outside
     if credential:
@@ -2101,7 +2127,155 @@ def _strip_timeout_prefix(tokens: list[str]) -> list[str] | None:
     return inner if inner else None
 
 
-def _loop_keyword_tier(tokens: list[str], settings: Settings) -> tuple[RiskLevel, str]:
+_SHELL_VAR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SIMPLE_VAR_REF = re.compile(
+    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
+)
+_MAX_LOOP_EXPANSIONS = 64
+_VAR_MUTATE_BUILTINS = frozenset({"export", "local", "declare", "typeset", "readonly", "unset"})
+
+
+def _invalidate_loop_var(
+    stack: list[tuple[str, tuple[str, ...] | None] | None], name: str
+) -> None:
+    for idx, entry in enumerate(stack):
+        if entry is not None and entry[0] == name:
+            stack[idx] = (name, None)
+
+
+def _update_loop_stack(
+    tokens: list[str],
+    stack: list[tuple[str, tuple[str, ...] | None] | None],
+) -> None:
+    """Track active ``for VAR in <literal items>`` bindings across loop scopes."""
+    if not tokens:
+        return
+    head = tokens[0]
+    if head == "for":
+        if (
+            len(tokens) >= 4
+            and _SHELL_VAR_NAME.fullmatch(tokens[1])
+            and tokens[2] == "in"
+        ):
+            items = tuple(tokens[3:])
+            if all(
+                item and "$" not in item and "`" not in item and not item.startswith("-")
+                for item in items
+            ):
+                stack.append((tokens[1], items))
+                return
+            stack.append((tokens[1], None))
+            return
+        stack.append(None)
+        return
+    if head in {"while", "until", "select"}:
+        stack.append(None)
+        return
+    if head == "done":
+        if stack:
+            stack.pop()
+        return
+    if not stack:
+        return
+    if head == "read":
+        bound_any = False
+        for token in tokens[1:]:
+            if _SHELL_VAR_NAME.fullmatch(token):
+                _invalidate_loop_var(stack, token)
+                bound_any = True
+        if not bound_any:
+            _invalidate_loop_var(stack, "REPLY")
+        return
+    if head in _VAR_MUTATE_BUILTINS:
+        for token in tokens[1:]:
+            if token.startswith("-"):
+                continue
+            var_name = token.split("=", 1)[0]
+            if _SHELL_VAR_NAME.fullmatch(var_name):
+                _invalidate_loop_var(stack, var_name)
+        return
+    for token in tokens:
+        candidate = token.lstrip("(")
+        if _ENV_ASSIGN.match(candidate):
+            _invalidate_loop_var(stack, candidate.split("=", 1)[0])
+        else:
+            break
+
+
+def _active_loop_vars(
+    stack: list[tuple[str, tuple[str, ...] | None] | None],
+) -> dict[str, tuple[str, ...]]:
+    active: dict[str, tuple[str, ...]] = {}
+    for entry in stack:
+        if entry is None:
+            continue
+        name, values = entry
+        if values is None:
+            active.pop(name, None)
+        else:
+            active[name] = values
+    return active
+
+
+def _expand_loop_vars(
+    args: list[str], loop_vars: dict[str, tuple[str, ...]] | None
+) -> list[str]:
+    """Expand references to literal ``for``-loop variables into concrete values."""
+    if not loop_vars:
+        return args
+    expanded: list[str] = []
+    for raw in args:
+        if "$" not in raw or "`" in raw:
+            expanded.append(raw)
+            continue
+        matches = list(_SIMPLE_VAR_REF.finditer(raw))
+        if not matches:
+            expanded.append(raw)
+            continue
+        pieces: list[str] = []
+        var_names: list[str] = []
+        cursor = 0
+        valid = True
+        for match in matches:
+            prefix = raw[cursor : match.start()]
+            if "$" in prefix:
+                valid = False
+                break
+            var_name = match.group(1) or match.group(2) or ""
+            if var_name not in loop_vars:
+                valid = False
+                break
+            pieces.append(prefix)
+            var_names.append(var_name)
+            cursor = match.end()
+        suffix = raw[cursor:]
+        if not valid or "$" in suffix:
+            expanded.append(raw)
+            continue
+        pieces.append(suffix)
+        total = 1
+        for var_name in var_names:
+            total *= len(loop_vars[var_name])
+            if total > _MAX_LOOP_EXPANSIONS:
+                valid = False
+                break
+        if not valid:
+            expanded.append(raw)
+            continue
+        combos = [pieces[0]]
+        for idx, var_name in enumerate(var_names):
+            tail = pieces[idx + 1]
+            values = loop_vars[var_name]
+            combos = [base + val + tail for base in combos for val in values]
+        expanded.extend(combos)
+    return expanded
+
+
+def _loop_keyword_tier(
+    tokens: list[str],
+    settings: Settings,
+    loop_vars: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[RiskLevel, str]:
     """Tier a segment that starts with shell grammar rather than a program.
 
     ``_split_segments`` cuts on ``;``/``|``/``&&``, so a loop arrives as
@@ -2120,11 +2294,15 @@ def _loop_keyword_tier(tokens: list[str], settings: Settings) -> tuple[RiskLevel
     if keyword in _KEYWORDS_WITH_BODY:
         if not rest:
             return RiskLevel.LOW, f"shell keyword {keyword}"
-        return _segment_tier(shlex.join(rest), settings)
+        return _segment_tier(shlex.join(rest), settings, loop_vars=loop_vars)
     return RiskLevel.LOW, f"shell keyword {keyword}"
 
 
-def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
+def _segment_tier(
+    segment: str,
+    settings: Settings,
+    loop_vars: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[RiskLevel, str]:
     # A heredoc body is code, not shell words: an apostrophe in a comment
     # would make shlex fail, and the body words would be tiered as paths.
     # Strip the body for tokenising and judge it on its own below; the
@@ -2147,7 +2325,7 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
         # `test` is already LOW for the same reason.
         return RiskLevel.LOW, "test is read-only"
     if tokens[0] in _LOOP_KEYWORDS:
-        return _loop_keyword_tier(tokens, settings)
+        return _loop_keyword_tier(tokens, settings, loop_vars=loop_vars)
     if tokens[0] == "env":
         tokens.pop(0)
         while tokens and (_ENV_ASSIGN.match(tokens[0]) or tokens[0] == "-i"):
@@ -2166,7 +2344,7 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
         inner = _strip_privilege_prefix(tokens)
         if inner is None:
             return RiskLevel.HIGH, f"{tokens[0]} with no bounded command escalates privileges"
-        return _segment_tier(shlex.join(inner), settings)
+        return _segment_tier(shlex.join(inner), settings, loop_vars=loop_vars)
     if tokens[0] == "timeout":
         # timeout is a time-box wrapper, not the work itself: tier the inner
         # command. `timeout 160 python -m pytest` is LOW; `timeout 10 rm -rf /`
@@ -2174,7 +2352,7 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
         inner = _strip_timeout_prefix(tokens)
         if inner is None:
             return RiskLevel.HIGH, "timeout with no bounded command"
-        return _segment_tier(shlex.join(inner), settings)
+        return _segment_tier(shlex.join(inner), settings, loop_vars=loop_vars)
     if tokens[0] in {"eval", "exec"} | _PRIVILEGE_TOOLS:
         return RiskLevel.HIGH, f"{tokens[0]} escalates privileges"
     name = PurePath(tokens[0]).name
@@ -2195,13 +2373,13 @@ def _segment_tier(segment: str, settings: Settings) -> tuple[RiskLevel, str]:
     # outside the workspace is not something a silent run should inspect.
     if name == "git" and _reinterpreted_safe(name, args):
         scope = _git_scope_option(args)
-        if scope is not None and _outside_path_reason([scope], settings) is not None:
+        if scope is not None and _outside_path_reason(_expand_loop_vars([scope], loop_vars), settings) is not None:
             return (
                 RiskLevel.MEDIUM,
                 f"git inspects a repository outside the workspace ({scope})",
             )
         return RiskLevel.LOW, "git read-only form"
-    level, boundary = _boundary_reason(name, args, segment, settings)
+    level, boundary = _boundary_reason(name, args, segment, settings, loop_vars=loop_vars)
     if boundary:
         return level, boundary
     if _is_headless_local_render(name, args, settings):
@@ -2332,16 +2510,26 @@ def _assess_command(command: str, settings: Settings) -> tuple[RiskLevel, str]:
     decision: tuple[RiskLevel, str] = (RiskLevel.LOW, "read-only command line")
     if sub_floor is RiskLevel.MEDIUM:
         decision = (RiskLevel.MEDIUM, sub_reason)
+    loop_stack: list[tuple[str, tuple[str, ...] | None] | None] = []
     for segment in segments:
+        heredoc = _heredoc_parts(segment)
+        segment_text = heredoc[0] if heredoc is not None else segment
         try:
-            words = shlex.split(segment)
+            words = shlex.split(segment_text)
         except ValueError:
             words = []
+            loop_stack.clear()
+        while words and words[0] in _KEYWORDS_WITH_BODY:
+            words.pop(0)
+        _update_loop_stack(words, loop_stack)
+        loop_vars = _active_loop_vars(loop_stack)
         if words and PurePath(words[0]).name == "cd" and len(words) > 1:
-            outside = _outside_path_reason(words[1:2], settings)
+            outside = _outside_path_reason(
+                _expand_loop_vars(words[1:2], loop_vars), settings
+            )
             if outside:
                 return RiskLevel.HIGH, outside
-        tier, reason = _segment_tier(segment, settings)
+        tier, reason = _segment_tier(segment, settings, loop_vars=loop_vars)
         if tier is RiskLevel.HIGH:
             return RiskLevel.HIGH, reason
         if tier is RiskLevel.MEDIUM:
