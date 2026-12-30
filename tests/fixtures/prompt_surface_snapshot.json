@@ -1,41 +1,41 @@
 {
-  "platform": "darwin",
+  "platform": "linux",
   "surfaces": {
     "interactive_grant": {
       "prompt_chars": 7435,
       "prompt_sha256": "ece0cda55577d3922d9571c91c43fa49c7abc6d2992079a43ffb81e0e480a61c",
       "prompt_tokens_est": 1859,
-      "tool_chars": 110263,
-      "tool_count": 138,
-      "tool_tokens_est": 27566,
-      "tools_sha256": "67b992dbaad7e144afdf2e323e9e13eee8a99f2b91d4b2f6b9d64f5cda24bc5c"
+      "tool_chars": 105998,
+      "tool_count": 129,
+      "tool_tokens_est": 26500,
+      "tools_sha256": "420bf136d9ea5d4c27c42fc08db40bc79ba5cece3708e5efcaead47c039c5ed1"
     },
     "interactive_proactive": {
       "prompt_chars": 8084,
       "prompt_sha256": "67f3192b9837f1091546ab4968c42d9969cb05d375c6ace9147668fee4813944",
       "prompt_tokens_est": 2021,
-      "tool_chars": 110263,
-      "tool_count": 138,
-      "tool_tokens_est": 27566,
-      "tools_sha256": "67b992dbaad7e144afdf2e323e9e13eee8a99f2b91d4b2f6b9d64f5cda24bc5c"
+      "tool_chars": 105998,
+      "tool_count": 129,
+      "tool_tokens_est": 26500,
+      "tools_sha256": "420bf136d9ea5d4c27c42fc08db40bc79ba5cece3708e5efcaead47c039c5ed1"
     },
     "interactive_proactive_off": {
       "prompt_chars": 6442,
       "prompt_sha256": "0db1d9aa29b8a49f33b8bd2ee8b03df8ee72acda4618fe0c68dde456f9fb4826",
       "prompt_tokens_est": 1611,
-      "tool_chars": 110263,
-      "tool_count": 138,
-      "tool_tokens_est": 27566,
-      "tools_sha256": "67b992dbaad7e144afdf2e323e9e13eee8a99f2b91d4b2f6b9d64f5cda24bc5c"
+      "tool_chars": 105998,
+      "tool_count": 129,
+      "tool_tokens_est": 26500,
+      "tools_sha256": "420bf136d9ea5d4c27c42fc08db40bc79ba5cece3708e5efcaead47c039c5ed1"
     },
     "unattended_conversation": {
       "prompt_chars": 6442,
       "prompt_sha256": "0db1d9aa29b8a49f33b8bd2ee8b03df8ee72acda4618fe0c68dde456f9fb4826",
       "prompt_tokens_est": 1611,
-      "tool_chars": 110263,
-      "tool_count": 138,
-      "tool_tokens_est": 27566,
-      "tools_sha256": "67b992dbaad7e144afdf2e323e9e13eee8a99f2b91d4b2f6b9d64f5cda24bc5c"
+      "tool_chars": 105998,
+      "tool_count": 129,
+      "tool_tokens_est": 26500,
+      "tools_sha256": "420bf136d9ea5d4c27c42fc08db40bc79ba5cece3708e5efcaead47c039c5ed1"
     }
   }
 }
