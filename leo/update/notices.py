@@ -11,7 +11,7 @@ from pathlib import Path
 from .. import __version__, db
 from ..contracts import current_turn_context, utcnow
 from . import verify
-from .receipt import ReceiptStore, reconcile_dead_receipt
+from .receipt import ReceiptStore, needs_reconciliation, reconcile_dead_receipt
 
 _LOG = logging.getLogger(__name__)
 _PREFIX = "update.notice."
@@ -64,7 +64,7 @@ async def deliver(adapters, *, health_probe=None) -> None:
             rid = key[len(_PREFIX):]
             path = store.path_for(rid)
             receipt = store.load(path) if path else None
-            if receipt and receipt.id == rid and receipt.outcome == "running" and not receipt.has_live_owner():
+            if receipt and receipt.id == rid and needs_reconciliation(receipt):
                 # If the detached verifier died without recording a verdict,
                 # probe /health so verification still requires proof that a new
                 # serving process (distinct from baseline_pid) is answering.
@@ -81,7 +81,12 @@ async def deliver(adapters, *, health_probe=None) -> None:
                     serving_pid=serving_pid,
                     home=home,
                 )
-            if not receipt or receipt.id != rid or receipt.outcome == "running":
+            if (
+                not receipt
+                or receipt.id != rid
+                or receipt.outcome == "running"
+                or needs_reconciliation(receipt)
+            ):
                 continue
             version = receipt.data.get("to_version")
             if receipt.data.get("rolled_back"):

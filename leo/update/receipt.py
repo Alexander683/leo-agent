@@ -458,6 +458,37 @@ def _positive_int(raw: Any) -> int | None:
     return value if value > 0 else None
 
 
+_SUPERVISOR_TERMINATED_PREFIX = "verification supervisor exited before completion ("
+
+
+def _failed_by_supervisor_termination(receipt: Receipt) -> bool:
+    """True when a restarted receipt was failed by an unexpected supervisor exit.
+
+    Matches the shared prefix written on both signal termination and supervisor
+    crashes; a healthy target under a new serving pid is still proof of success.
+    """
+    if receipt.outcome != "failed":
+        return False
+    if receipt.data.get("verified") or receipt.data.get("rolled_back"):
+        return False
+    if not receipt.data.get("restarted"):
+        return False
+    for step in reversed(list(iter_steps(receipt))):
+        if step.get("name") == "verify":
+            return (
+                step.get("status") == "failed"
+                and str(step.get("detail") or "").startswith(_SUPERVISOR_TERMINATED_PREFIX)
+            )
+    return False
+
+
+def needs_reconciliation(receipt: Receipt) -> bool:
+    """True when a receipt should be checked by dead-supervisor reconciliation."""
+    if receipt.has_live_owner():
+        return False
+    return receipt.outcome == "running" or _failed_by_supervisor_termination(receipt)
+
+
 def reconcile_dead_receipt(
     receipt: Receipt,
     *,
@@ -468,7 +499,9 @@ def reconcile_dead_receipt(
     home: Path | None = None,
     now: datetime | None = None,
 ) -> bool:
-    """Close a ``running`` receipt on disk whose owning processes have died.
+    """Close a ``running`` receipt on disk whose owning processes have died, or
+    re-open a receipt prematurely failed by supervisor termination once the
+    target commit/version is healthy under a new pid.
 
     Guards concurrent reconcilers across processes with a lock and disk re-read
     so only the first closer prunes snapshots and writes the final verdict.
@@ -478,7 +511,7 @@ def reconcile_dead_receipt(
     process on the target commit/version (not matching the dead updater pid)
     still verifies rather than sending a false failure alarm.
     """
-    if receipt.outcome != "running" or receipt.has_live_owner():
+    if not needs_reconciliation(receipt):
         return False
 
     canonical = receipt.path
@@ -498,10 +531,11 @@ def reconcile_dead_receipt(
         fresh = receipt.store.load(canonical)
         if fresh is None:
             return False
-        if fresh.outcome != "running" or fresh.has_live_owner():
+        if not needs_reconciliation(fresh):
             receipt.path = fresh.path
             receipt.data = fresh.data
             return False
+        reopening = fresh.outcome != "running"
 
         restarted = bool(fresh.data.get("restarted"))
         standalone = fresh.data.get("install_kind") == "standalone"
@@ -561,6 +595,10 @@ def reconcile_dead_receipt(
                 "Reconciled dead-supervisor receipt %s as verified (%s, pid=%s)",
                 fresh.id, label, actual_pid,
             )
+        elif reopening:
+            receipt.path = fresh.path
+            receipt.data = fresh.data
+            return False
         else:
             rolled_back = bool(fresh.data.get("rolled_back") or (restarted and on_previous))
             if rolled_back:
