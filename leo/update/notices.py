@@ -81,7 +81,12 @@ async def deliver(adapters, *, health_probe=None) -> None:
                     serving_pid=serving_pid,
                     home=home,
                 )
-            if not receipt or receipt.id != rid or receipt.outcome == "running":
+            if (
+                not receipt
+                or receipt.id != rid
+                or receipt.outcome == "running"
+                or needs_reconciliation(receipt)
+            ):
                 continue
             version = receipt.data.get("to_version")
             if receipt.data.get("rolled_back"):

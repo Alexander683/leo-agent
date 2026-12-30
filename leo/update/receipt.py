@@ -462,7 +462,11 @@ _SUPERVISOR_TERMINATED_PREFIX = "verification supervisor exited before completio
 
 
 def _failed_by_supervisor_termination(receipt: Receipt) -> bool:
-    """True when a restarted receipt was prematurely failed by supervisor exit."""
+    """True when a restarted receipt was failed by an unexpected supervisor exit.
+
+    Matches the shared prefix written on both signal termination and supervisor
+    crashes; a healthy target under a new serving pid is still proof of success.
+    """
     if receipt.outcome != "failed":
         return False
     if receipt.data.get("verified") or receipt.data.get("rolled_back"):

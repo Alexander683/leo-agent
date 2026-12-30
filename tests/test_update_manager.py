@@ -1916,12 +1916,28 @@ def test_notices_deliver_reopens_sigterm_failed_receipt(tmp_path, monkeypatch):
     monkeypatch.setattr(notices.db, "fetchall", fake_fetchall)
     monkeypatch.setattr(notices.db, "execute", fake_execute)
 
+    # Transient unhealthy or baseline-pid probes must defer without sending a false alarm.
+    asyncio.run(notices.deliver(
+        {"telegram": _Adapter()},
+        health_probe=lambda: None,
+    ))
+    asyncio.run(notices.deliver(
+        {"telegram": _Adapter()},
+        health_probe=lambda: {"ok": True, "pid": 1234},
+    ))
+    assert sent == []
+    assert f"update.notice.{receipt.id}" in kv
+    assert store.load(receipt.path).outcome == "failed"
+    assert all(p.exists() for p in copies)
+
+    # A later healthy probe under a new pid verifies, prunes, sends success, and clears the row.
     asyncio.run(notices.deliver(
         {"telegram": _Adapter()},
         health_probe=lambda: {"ok": True, "pid": 5678},
     ))
     assert len(sent) == 1
     assert "passed the health check" in sent[0]
+    assert f"update.notice.{receipt.id}" not in kv
     assert store.load(receipt.path).outcome == "success"
     assert [p for p in copies if p.exists()] == copies[-2:]
 
